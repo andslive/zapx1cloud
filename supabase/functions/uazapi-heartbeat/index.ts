@@ -14,9 +14,8 @@ import {
   buildSafeProfileSyncSummary,
 } from "../_shared/uazapi-safe-log.ts";
 import { loadGuardConfig } from "../_shared/meta-chip-guard/config.ts";
-import { probeWithInstanceState } from "../_shared/meta-chip-guard/probe.ts";
-import { recordGuardObservations, type Sweep } from "../_shared/meta-chip-guard/record.ts";
-import { type Observation, observationFromProbe } from "../_shared/meta-chip-guard/streak.ts";
+import { recordGuardObservations } from "../_shared/meta-chip-guard/record.ts";
+import { inconclusiveObservation, type Observation, observationFromStatus } from "../_shared/meta-chip-guard/streak.ts";
 import { createSupabaseGuardStore } from "../_shared/meta-chip-guard/store.ts";
 
 const corsHeaders = {
@@ -322,7 +321,7 @@ function buildDisconnectMessage(connection: ConnectionInfo, suspectedAt: string)
  * Processa os episódios de desconexão vencidos (agendamento persistente: a fila é a tabela, o gatilho é o tick do
  * heartbeat). Consulta DIRETA à UazAPI com o token real da conexão; sem requisição aberta aguardando.
  */
-async function processDisconnectEpisodes(supabase: any, platformSettings: any, observations: Observation[] | null = null) {
+async function processDisconnectEpisodes(supabase: any, platformSettings: any) {
   const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
   const tokens = new Map<string, string>();
   const deps: Deps = {
@@ -337,14 +336,7 @@ async function processDisconnectEpisodes(supabase: any, platformSettings: any, o
       tokens.set(id, instance_token || platformSettings?.uazapi_admin_token || "");
       return info as ConnectionInfo;
     },
-    probe: async (conn) => {
-      const token = tokens.get(conn.id) || "";
-      if (!observations) return probeInstance(uazapiUrl, token, { timeoutMs: 10_000 });
-      // reaproveita a MESMA consulta para a pausa de anúncios (nenhuma chamada extra à UazAPI)
-      const { result, instanceState } = await probeWithInstanceState(uazapiUrl, token, { timeoutMs: 10_000 });
-      observations.push(observationFromProbe(conn, result, new Date(), instanceState));
-      return result;
-    },
+    probe: (conn) => probeInstance(uazapiUrl, tokens.get(conn.id) || "", { timeoutMs: 10_000 }),
     getRecipient: async (orgId) => {
       const { data } = await supabase.from("organizations").select("admin_status_notify_phone, admin_status_alerts_enabled").eq("id", orgId).maybeSingle();
       return { phone: data?.admin_status_notify_phone || null, enabled: data?.admin_status_alerts_enabled !== false };
@@ -448,14 +440,20 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     }
 }
 
-async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), sweep: Sweep | null = null) {
+async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null) {
 
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
     
-    if (!token || !uazapiUrl) return;
+    // pausa automática de anúncios: no máximo uma observação por conexão, da MESMA resposta (sem consulta extra)
+    const watch = inst.archived_at ? null : observations;
+    let observed = false;
 
-    let sweepCounted = false; // pausa automática: só conta, não muda o fluxo
+    if (!token || !uazapiUrl) {
+        watch?.push(inconclusiveObservation(inst, "not_configured", new Date()));
+        return;
+    }
+
     try {
         const res = await fetch(`${uazapiUrl}/instance/status`, {
             method: "GET",
@@ -463,6 +461,10 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         });
 
         const data = await res.json().catch(() => ({}));
+        if (watch) {
+            watch.push(observationFromStatus(inst, res.ok, res.status, data, new Date()));
+            observed = true;
+        }
         
         // [UAZAPI_RAW_STATUS] — achado de segurança corrigido: o corpo
         // bruto de GET /instance/status inclui o token em texto puro;
@@ -611,15 +613,6 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
 
         // Classificação estrita: só um estado explícito de desconexão (HTTP ok) comprova queda.
         const probeResult = classifyStatus(res.ok, res.status, data);
-        // amostra de saúde: só quem estava conectado (instâncias mortas há dias não podem suspender tudo)
-        if (sweep && !inst.archived_at && inst.last_real_whatsapp_state === "CONNECTED") {
-            sweepCounted = true;
-            if (!res.ok || (probeResult.kind === "inconclusive" && probeResult.reason === "empty_body")) sweep.failed++;
-            else sweep.ok++;
-            if (probeResult.kind === "disconnected") {
-                sweep.newlyDisconnected.push({ organization_id: inst.organization_id, connection_id: inst.id });
-            }
-        }
 
         if (oldRealState === "CONNECTED" && !isConnected) {
             if (probeResult.kind === "disconnected") {
@@ -688,7 +681,7 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         await processWebhookHealth(supabase, inst, platformSettings);
 
     } catch (err) {
-        if (sweep && !sweepCounted && !inst.archived_at && inst.last_real_whatsapp_state === "CONNECTED") sweep.failed++;
+        if (watch && !observed) watch.push(inconclusiveObservation(inst, "request_failed", new Date()));
 
         console.error(`[uazapi-heartbeat] health check failed for ${inst.name}:`, err.message);
     }
@@ -792,6 +785,31 @@ async function processAckRetries(supabase: any, platformSettings: any) {
     }
 }
 
+/**
+ * Grava as observações e SÓ DEPOIS chama o executor (a chamada à Meta acontece só nele). O heartbeat espera a gravação
+ * no máximo 8 s; se demorar, ela continua em segundo plano e o executor é chamado quando ela terminar.
+ */
+async function recordAndDispatchGuard(supabase: any, config: ReturnType<typeof loadGuardConfig>, observations: Observation[]) {
+  const recorded = recordGuardObservations({
+    store: createSupabaseGuardStore(supabase), config, now: () => new Date(),
+    log: (event, fields) => console.log(`[META_CHIP_GUARD] ${JSON.stringify({ event, ...fields })}`),
+  }, observations).catch((e) => console.error("[META_CHIP_GUARD] record failed:", e?.message));
+  const dispatched = recorded.then(() =>
+    fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/meta-chip-guard`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}`, "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(90_000),
+    })
+  ).then((r) => r.body?.cancel())
+    .catch((e) => console.error("[META_CHIP_GUARD] dispatch failed:", e?.message));
+  (globalThis as any).EdgeRuntime?.waitUntil?.(dispatched);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([recorded, new Promise<void>((resolve) => { timer = setTimeout(resolve, 8_000); })]);
+  clearTimeout(timer);
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -812,11 +830,10 @@ Deno.serve(async (req) => {
         }
     }
 
-    // Pausa automática de anúncios (desligada por padrão): o heartbeat só registra o que já observou.
+    // Pausa automática de anúncios (desligada por padrão): só na varredura completa.
     const guardConfig = loadGuardConfig((name) => Deno.env.get(name));
-    const observations: Observation[] | null = guardConfig.enabled ? [] : null;
-    const sweep: Sweep | null = guardConfig.enabled && source !== "manual_sync" && !payload.organization_id
-      ? { ok: 0, failed: 0, newlyDisconnected: [] }
+    const observations: Observation[] | null = guardConfig.enabled && source !== "manual_sync" && !payload.organization_id
+      ? []
       : null;
 
     // 2. Health Monitoring
@@ -838,29 +855,14 @@ Deno.serve(async (req) => {
         // (duas instanciações distintas resolvidas via esm.sh) — não é
         // mudança de comportamento.
         const presencePolicies = await loadEnabledPresencePolicies(supabase as any);
-        await Promise.all(instances.map(inst => processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, sweep)));
+        await Promise.all(instances.map(inst => processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations)));
     }
+
+    // 2a. Registro e disparo imediato da pausa, antes das etapas demoradas; nunca interrompe o heartbeat.
+    if (observations) await recordAndDispatchGuard(supabase, guardConfig, observations);
 
     // 2b. Episódios de desconexão vencidos (confirmação direta na UazAPI + alerta único). Persistente no banco.
-    const episodesResult = await processDisconnectEpisodes(supabase, platformSettings, observations);
-
-    // 2c. Registro para a pausa de anúncios: com prazo e sem nunca interromper o heartbeat.
-    if (observations) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          recordGuardObservations({
-            store: createSupabaseGuardStore(supabase), config: guardConfig, now: () => new Date(),
-            log: (event, fields) => console.log(`[META_CHIP_GUARD] ${JSON.stringify({ event, ...fields })}`),
-          }, observations, sweep),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("record_timeout")), 8_000); }),
-        ]);
-      } catch (e) {
-        console.error("[META_CHIP_GUARD] record failed:", (e as Error)?.message);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
+    const episodesResult = await processDisconnectEpisodes(supabase, platformSettings);
 
     // 3. ACK Verification
     await processAckRetries(supabase, platformSettings);

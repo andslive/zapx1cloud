@@ -1,51 +1,43 @@
-/**
- * Configuração da pausa automática por chip desconectado.
- * Padrão seguro: desligada e, quando ligada, em simulação até alguém definir DRY_RUN="false".
- */
+/** Configuração do guard. Desligado e em simulação por padrão: só o valor exato libera. */
 export interface GuardConfig {
   enabled: boolean;
   dryRun: boolean;
+  /** respostas explícitas consecutivas de desconexão (anti-oscilação, ANTES da confirmação). Nunca menos de 4. */
   confirmations: number;
+  /** apenas ALERTA de queda em massa: nunca bloqueia pausa */
   massThreshold: number;
   massWindowMs: number;
-  /** Idade máxima da última confirmação de queda para permitir escrita na Meta. */
+  /** o executor só age se o heartbeat observou a conexão neste intervalo */
   maxEvidenceAgeMs: number;
+  /** intervalo mínimo entre rondas de proteção da mesma intenção */
   enforceIntervalMs: number;
+  /** re-pausas na janela que disparam o alerta crítico (a proteção continua) */
   conflictCount: number;
   conflictWindowMs: number;
-  maxAttempts: number;
-  maxWritesPerRun: number;
+  /** orçamento de tempo de uma execução; o restante segue na próxima */
+  runBudgetMs: number;
   graphVersion: string;
   notifyInDryRun: boolean;
 }
 
-export type EnvGet = (name: string) => string | undefined;
-
-const MIN = 60_000;
-
-function int(v: string | undefined, fallback: number, min: number): number {
-  const n = Number(v);
-  return v && Number.isInteger(n) && n >= min ? n : fallback;
-}
-
-export function loadGuardConfig(env: EnvGet): GuardConfig {
+export function loadGuardConfig(env: (name: string) => string | undefined): GuardConfig {
+  const num = (name: string, fallback: number, min: number) => {
+    const v = Number(env(name));
+    return Number.isInteger(v) && v >= min ? v : fallback;
+  };
   const version = env("META_CHIP_GUARD_GRAPH_VERSION") ?? "";
   return {
     enabled: env("META_CHIP_GUARD_ENABLED") === "true",
-    // só o texto exato "false" desliga a simulação
     dryRun: env("META_CHIP_GUARD_DRY_RUN") !== "false",
-    // menos que 4 nunca é aceito
-    confirmations: int(env("META_CHIP_GUARD_CONFIRMATIONS"), 4, 4),
-    massThreshold: int(env("META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD"), 4, 2),
-    massWindowMs: int(env("META_CHIP_GUARD_MASS_DISCONNECT_WINDOW_MINUTES"), 10, 1) * MIN,
-    maxEvidenceAgeMs: 5 * MIN,
-    enforceIntervalMs: 5 * MIN,
+    confirmations: num("META_CHIP_GUARD_CONFIRMATIONS", 4, 4),
+    massThreshold: num("META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD", 4, 2),
+    massWindowMs: num("META_CHIP_GUARD_MASS_DISCONNECT_WINDOW_MINUTES", 10, 1) * 60_000,
+    maxEvidenceAgeMs: 10 * 60_000,
+    enforceIntervalMs: 30_000,
     conflictCount: 3,
-    conflictWindowMs: 60 * MIN,
-    maxAttempts: 5,
-    maxWritesPerRun: int(env("META_CHIP_GUARD_MAX_WRITES_PER_RUN"), 15, 1),
-    graphVersion: /^v\d{2}\.\d$/.test(version) ? version : "v27.0",
-    notifyInDryRun: env("META_CHIP_GUARD_DRY_RUN_NOTIFY") === "true",
+    conflictWindowMs: 60 * 60_000,
+    runBudgetMs: 60_000,
+    graphVersion: /^v\d+\.\d+$/.test(version) ? version : "v27.0",
+    notifyInDryRun: env("META_CHIP_GUARD_NOTIFY_IN_DRY_RUN") === "true",
   };
 }
-// META_CHIP_GUARD_AUTO_REACTIVATE não é lido de propósito: reativação automática não existe neste código.

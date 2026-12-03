@@ -1,129 +1,118 @@
 # Pausa automática de campanhas Meta quando o chip cai
 
-Estado: implementado em branch, **não publicado e não ativado**. Cada passo de produção abaixo exige autorização
-vinculada ao hash do commit revisado.
+Estado: branch `agent/meta-chip-guard-20261203`, **não publicado e não ativado**. Revisão independente aprovou publicar
+**somente em simulação**; há duas correções pendentes antes do modo real (fim deste documento). Cada passo de produção
+exige autorização vinculada ao hash do commit.
 
 ## Como funciona
 
-1. O heartbeat grava, a partir das consultas que já faz, quantas respostas **explícitas** de desconexão seguidas cada
-   chip teve. A regra do alerta atual não mudou.
-2. Com 4 seguidas (intervalo mínimo de 59 s) e episódio aberto, cria uma intenção (`meta_guard_intents`).
-3. A função `meta-chip-guard` executa: campanhas ativas cujo nome tem o código exato do chip, depois os conjuntos
-   dessas campanhas (por `campaign_id`). Revalida a queda antes de cada escrita. Nunca reativa nada.
+1. O heartbeat usa a MESMA resposta de `/instance/status` que já consulta (nenhuma consulta extra). Só conta como queda:
+   `connected=false`, `loggedIn=false`, `resetting` diferente de true e `instance.status` de queda. Timeout, erro,
+   401/403/5xx, resposta incompleta, CONNECTING, HIBERNATED e desconhecido interrompem a sequência.
+2. 4 seguidas (intervalo mínimo de 45 s) confirmam a queda. Depois disso só um CONNECTED a desfaz.
+3. O heartbeat grava a intenção e chama a função `meta-chip-guard` na mesma execução (sem cron próprio).
+4. O executor pausa primeiro todas as campanhas ACTIVE com o código exato (de todos os chips), depois os conjuntos
+   ACTIVE por `campaign_id`. Revalida antes de cada escrita. Sem teto de tentativas ou de re-pausas. Só envia PAUSED.
+5. Reconexão: encerra o episódio e avisa o que ficou pausado. Nada é reativado.
 
-Não pausa: timeout, erro, 401/403/5xx, CONNECTING, HIBERNATED, estado desconhecido; campanha sem código ou com mais de
-um; chip sem código confirmado ou ambíguo; queda anterior à ativação, com mais de 60 min ou já simulada; durante o
-disjuntor ou UazAPI instável.
+Alertas ao dono: falha/limite/token ("campanha possivelmente gastando"), 3 re-pausas em 60 min, 4+ quedas em 10 min,
+UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum deles bloqueia pausa.
 
-## Variáveis (segredos das Edge Functions)
+## Variáveis e chaves
 
 | Nome | Padrão | |
 |---|---|---|
 | `META_CHIP_GUARD_ENABLED` | `false` | só `true` liga |
 | `META_CHIP_GUARD_DRY_RUN` | `true` | só `false` permite escrita |
 | `META_CHIP_GUARD_CONFIRMATIONS` | `4` | mínimo 4 |
-| `META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD` | `4` | |
-| `META_CHIP_GUARD_MASS_DISCONNECT_WINDOW_MINUTES` | `10` | |
+| `META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD` / `_WINDOW_MINUTES` | `4` / `10` | só alerta |
 | `META_CHIP_GUARD_GRAPH_VERSION` | `v27.0` | |
-
-Não há `AUTO_REACTIVATE`: não existe código de reativação.
+| `meta_guard_settings.writes_enabled` | `false` | chave de emergência no banco, lida antes de cada POST |
 
 ## Token da Meta
 
-1. Business Manager → Configurações do negócio → Usuários do sistema → criar um usuário do sistema **só para isto**.
-2. Adicionar um app do negócio ao usuário e atribuir **apenas** as três contas (1486618722098425, 1021757793955471,
-   27923170223983356) com permissão de gerenciar campanhas.
-3. Gerar o token com `ads_management`. Não reutilizar token de Pixel/CAPI, WhatsApp ou Claude Desktop.
-4. Pedir acesso **Standard/Full** à Marketing API. No acesso limitado (60 pontos / 5 min; escrita = 3) pausar um chip com
-   muitas campanhas leva mais de uma janela.
-5. Gravar no Vault pelo SQL Editor do Supabase (nunca em chat, arquivo ou histórico de shell). Depois, apagar a consulta
-   salva no editor.
+1. Business Manager → Configurações do negócio → Usuários do sistema: criar um **só para isto** (no acesso limitado há
+   1 usuário do sistema + 1 admin).
+2. App do mesmo Business, com acesso à Marketing API, instalado nesse usuário.
+3. Atribuir **apenas** as contas 1486618722098425, 1021757793955471 e 27923170223983356, com gerenciamento de campanhas.
+4. Gerar o token com `ads_management` (a documentação diz que, para contas próprias, o acesso padrão a `ads_read` e
+   `ads_management` basta; `business_management` não é exigido por nenhum trecho lido).
+5. Validade: a documentação recomenda token de 60 dias (renovar antes de vencer, senão se perde) e também descreve o
+   token sem expiração, se o negócio permitir. Para esta proteção, sem expiração evita ficar desprotegido por
+   esquecimento; com 60 dias, é obrigatório ter lembrete e rotina de troca.
+6. Gravar no Vault pelo SQL Editor (nunca em chat, arquivo ou shell) e apagar a consulta salva:
 
 ```sql
--- uma vez por conta
 INSERT INTO meta_guard_ad_accounts (organization_id, ad_account_id, name, enabled)
-VALUES ('<org>', '1486618722098425', 'All Things Zen', true);
-SELECT set_meta_guard_token('<org>', '1486618722098425', '<colar o token>');
+VALUES ('<org>', '<conta>', '<nome>', true);
+SELECT set_meta_guard_token('<org>', '<conta>', '<colar o token>');
 ```
 
-A forma exata de gerar um token sem expiração não foi conferida na documentação oficial: confira ao criar.
+7. Validar cada conta em simulação: o executor lista campanhas; falha de token/permissão gera alerta.
 
-## Publicação (ordem)
+Limites (por conta): acesso limitado = 60 pontos, decaimento 300 s, bloqueio 300 s; leitura 1, escrita 3. Acesso total =
+9000 pontos, bloqueio 60 s; exige 500 chamadas em 15 dias com menos de 15% de erro. Também: 1 edição por objeto a cada
+30 s. Peça o acesso total antes do modo real.
 
-Pré-condições: branch revisada; heartbeat publicado ainda igual à base `2e68d1f`; Supabase CLI logado.
+Fontes: developers.facebook.com/docs/marketing-api/overview/rate-limiting, /overview/authorization,
+/system-users/install-apps-and-generate-tokens. Não confirmado em documentação: passo a passo da interface para criar o
+usuário e atribuir contas.
 
-1. Aplicar **somente** `supabase/migrations/20261204000000_meta_chip_guard.sql` (nunca `db push`). É aditiva.
-2. Publicar `meta-chip-guard` e `uazapi-heartbeat` do commit aprovado, com a função desligada (sem variáveis).
-   Conferir: heartbeat respondendo 200 e alertas normais.
-3. Cadastrar contas, tokens e códigos de chip:
+## Publicação em simulação (ordem)
+
+Pré-condição: heartbeat publicado ainda igual à base `2e68d1f`. **`origin/main` não contém o heartbeat publicado: publicar
+sempre do commit aprovado desta branch.**
+
+1. Aplicar **somente** `supabase/migrations/20261204000000_meta_chip_guard.sql` (nunca `db push`).
+2. Publicar `meta-chip-guard` e `uazapi-heartbeat`, sem variáveis. Conferir heartbeat 200 e alertas normais.
+3. Cadastrar contas, tokens e códigos de chip (conferidos um a um):
 
 ```sql
--- conferir um a um; nunca preencher em lote a partir do nome
 INSERT INTO meta_guard_chip_codes (connection_id, organization_id, ad_code, status, confirmed_by)
-VALUES ('<id da conexão>', '<org>', '81', 'confirmed', '<quem conferiu>');
+VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
 ```
 
-4. Habilitar a organização e ligar em simulação (`ENABLED=true`, `DRY_RUN` ausente):
+4. `INSERT INTO meta_guard_settings (organization_id, activated_at) VALUES ('<org>', now());` (`writes_enabled` fica false)
+5. `META_CHIP_GUARD_ENABLED=true`, com `DRY_RUN` ausente.
 
-```sql
-INSERT INTO meta_guard_settings (organization_id, activated_at) VALUES ('<org>', now());
-```
+## Antes do modo real
 
-5. Agendar o executor (mesmo padrão de autenticação dos crons atuais):
+- Corrigir e revisar as duas pendências; observar a simulação com pelo menos uma queda real.
+- Conferir o estado bruto das quedas: `SELECT connection_id, streak, confirmed_at, last_result FROM meta_guard_streaks;`
+- Revisar o plano: `SELECT object_type, object_name, ad_code, created_at FROM meta_guard_actions WHERE dry_run;`
+- Revisar o passivo retido: `SELECT * FROM meta_guard_intents WHERE status IN ('held','blocked');`
+- Definir `activated_at = now()` no momento da virada, `writes_enabled = true` e então `DRY_RUN=false`.
+- Sempre que religar depois de um período desligado, atualizar `activated_at = now()` antes.
 
-```sql
-SELECT cron.schedule('meta-chip-guard', '* * * * *', $$
-  SELECT net.http_post(
-    url := (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='SUPABASE_URL') || '/functions/v1/meta-chip-guard',
-    headers := jsonb_build_object('Content-Type','application/json',
-      'Authorization','Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name='SUPABASE_SERVICE_ROLE_KEY')),
-    body := '{}'::jsonb);
-$$);
-```
-
-Conferir em `net._http_response` que a resposta é 200. Um `403 forbidden` indica que a chave do Vault difere da
-`SUPABASE_SERVICE_ROLE_KEY` da função.
-
-## Critérios para sair da simulação (pelo menos alguns dias e uma queda real)
-
-```sql
--- o que a UazAPI devolve de fato numa queda (confirmar que não vem como hibernated/outro)
-SELECT connection_id, streak, last_result, updated_at FROM meta_guard_streaks ORDER BY updated_at DESC;
-SELECT status, status_reason, dry_run, count(*) FROM meta_guard_intents GROUP BY 1,2,3;
-SELECT object_type, object_name, ad_code, ad_account_id, created_at FROM meta_guard_actions WHERE dry_run ORDER BY created_at DESC;
-SELECT uazapi_unhealthy_until, breaker_tripped_at, breaker_reason FROM meta_guard_settings;
-```
-
-Além disso: a rotina horária que opera pelo "ads MCP server" precisa ter dono e regra de precedência definidos.
-
-Só então `META_CHIP_GUARD_DRY_RUN=false`. Chips já caídos nesse momento ficam retidos para revisão.
-
-## Operação
-
-```sql
-SELECT meta_guard_approve_intent('<intent>', '<quem>');  -- libera UMA intenção retida/bloqueada; ainda revalida a queda
-SELECT meta_guard_clear_breaker('<org>');               -- rearma o disjuntor; não libera o acumulado
-```
+Aprovação do passivo (só quedas já existentes): `SELECT meta_guard_approve_intent('<intent>', '<quem>');`
 
 ## Rollback
 
-1. `META_CHIP_GUARD_ENABLED=false` (efeito imediato, sem deploy).
-2. `SELECT cron.unschedule('meta-chip-guard');`
-3. Se necessário, republicar o heartbeat do commit `2e68d1f`.
-4. As tabelas podem ficar: nada fora da funcionalidade depende delas.
+1. Parar escritas na hora: `UPDATE meta_guard_settings SET writes_enabled = false;` (um POST já em voo não é recolhível).
+2. `META_CHIP_GUARD_ENABLED=false`.
+3. Se necessário, republicar o heartbeat de `2e68d1f`. As tabelas podem ficar.
 
-O que foi pausado **não** volta sozinho. Lista para reativação manual:
+O que foi pausado não volta sozinho:
 
 ```sql
-SELECT ad_account_id, object_type, object_id, object_name, confirmed_at
-  FROM meta_guard_actions WHERE result = 'paused' AND NOT dry_run ORDER BY confirmed_at DESC;
+SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
+  FROM meta_guard_actions WHERE NOT dry_run AND (result = 'paused' OR result = 'unconfirmed') ORDER BY confirmed_at DESC;
 ```
+
+## Pendências antes do modo real (revisão de 03/12, rodada 2)
+
+1. `save_meta_guard_streaks` aceita empate de `updated_at` e `last_heartbeat_at` pode retroceder com execuções
+   concorrentes. Proposta: comparação estrita e atualização monotônica.
+2. O lease de 2 min da intenção pode vencer numa execução longa (o orçamento de 60 s não cobre leituras/paginação).
+   Proposta: renovar o lease antes de cada escrita e abandonar a execução se o perder.
 
 ## Limitações conhecidas
 
-- Só campanhas com status configurado `ACTIVE` são tratadas; conjuntos sob uma campanha já pausada por outra pessoa não
-  são alterados (reativar essa campanha manualmente faz a automação pausar campanha e conjuntos no ciclo seguinte).
-- Após 3 re-pausas do mesmo item em 60 min a automação para de disputar e alerta: o item pode continuar gastando.
-- A contagem de re-pausas é por intenção (reinicia após uma reconexão).
-- Com o disjuntor disparado, intenções que já estavam em reforço continuam re-pausando.
-- Os avisos usam o canal atual (uma instância conectada); sem nenhuma, ficam pendentes e falham após 5 tentativas.
+- Se a UazAPI responder "desconectado" de forma completa e coerente para todos, todos serão pausados: a API não permite
+  distinguir. Há alerta de queda em massa e a chave de emergência.
+- Um chip que ficou mais de 60 min sem resposta válida entre o último CONNECTED e a queda fica retido, com alerta crítico.
+- Chip que oscila (um CONNECTED a cada poucas consultas) não chega a ser confirmado.
+- Campanha mantida pausada por outra pessoa: os conjuntos dela não são tocados.
+- Campanha sem código no nome, ou código sem instância confirmada, não é protegida.
+- Avisos saem por uma instância conectada; sem nenhuma, falham após 5 tentativas.
+- Testes integrados: `scripts/meta-chip-guard-it/run.sh` (exige Docker; usa apenas serviços locais e falsos).

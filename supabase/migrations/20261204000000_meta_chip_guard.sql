@@ -4,10 +4,8 @@
 
 CREATE TABLE public.meta_guard_settings (
   organization_id uuid PRIMARY KEY REFERENCES public.organizations(id) ON DELETE CASCADE,
-  activated_at timestamptz,                 -- quedas anteriores são passivo: exigem aprovação individual
-  breaker_tripped_at timestamptz,
-  breaker_reason text,
-  uazapi_unhealthy_until timestamptz,
+  activated_at timestamptz,                 -- quedas já existentes na ativação são passivo para revisão
+  writes_enabled boolean NOT NULL DEFAULT false, -- chave de emergência, lida antes de cada escrita na Meta
   last_heartbeat_at timestamptz
 );
 
@@ -28,6 +26,7 @@ CREATE TABLE public.meta_guard_ad_accounts (
   name text NOT NULL,
   enabled boolean NOT NULL DEFAULT false,
   token_secret_ref uuid,
+  blocked_until timestamptz,                -- limite de requisições/token
   PRIMARY KEY (organization_id, ad_account_id)
 );
 
@@ -46,10 +45,12 @@ CREATE TABLE public.meta_guard_campaign_links (
 CREATE TABLE public.meta_guard_streaks (
   connection_id uuid PRIMARY KEY REFERENCES public.evolution_instances(id) ON DELETE CASCADE,
   organization_id uuid NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
-  episode_id uuid,
+  down_id uuid,                             -- identifica a queda atual
   streak integer NOT NULL DEFAULT 0,
-  generation integer NOT NULL DEFAULT 0,
-  first_disconnect_at timestamptz,
+  confirmed_at timestamptz,
+  stale boolean NOT NULL DEFAULT false,
+  armed_at timestamptz,                     -- última vez visto CONNECTED
+  outage_started_at timestamptz,
   last_disconnect_at timestamptz,
   last_result text NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now()
@@ -62,9 +63,8 @@ CREATE TABLE public.meta_guard_intents (
   connection_id uuid NOT NULL,
   ad_code text,
   episode_id uuid NOT NULL,
-  generation integer NOT NULL,
   dry_run boolean NOT NULL,
-  status text NOT NULL CHECK (status IN ('pending', 'enforcing', 'held', 'blocked', 'failed', 'cancelled', 'recovered')),
+  status text NOT NULL CHECK (status IN ('pending', 'enforcing', 'held', 'blocked', 'cancelled', 'recovered')),
   status_reason text,
   attempts integer NOT NULL DEFAULT 0,
   next_attempt_at timestamptz,
@@ -73,7 +73,7 @@ CREATE TABLE public.meta_guard_intents (
   version integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (episode_id, generation, dry_run)
+  UNIQUE (episode_id, dry_run)                -- episode_id = down_id da contagem
 );
 CREATE INDEX meta_guard_intents_status ON public.meta_guard_intents (organization_id, status);
 
@@ -96,10 +96,12 @@ CREATE TABLE public.meta_guard_actions (
   status_confirmed text,
   reason text NOT NULL DEFAULT 'CHIP_DISCONNECTED',
   result text NOT NULL CHECK (result IN
-    ('planned', 'paused', 'already_paused', 'unconfirmed', 'retry', 'failed', 'dry_run', 'blocked', 'conflict', 'abandoned')),
+    ('planned', 'paused', 'already_paused', 'unconfirmed', 'retry', 'dry_run', 'abandoned')),
   attempts integer NOT NULL DEFAULT 0,
   write_sent boolean NOT NULL DEFAULT false,
   error_code text,
+  next_attempt_at timestamptz,
+  adsets_listed boolean NOT NULL DEFAULT false,
   idempotency_key text NOT NULL UNIQUE,
   association_source text NOT NULL CHECK (association_source IN ('name', 'manual')),
   run_id text NOT NULL,
@@ -162,7 +164,19 @@ RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
    WHERE a.organization_id = p_organization_id AND a.ad_account_id = p_ad_account_id AND a.enabled
 $$;
 
--- Revisão humana. Aprovar libera UMA intenção; o executor ainda revalida a queda antes de qualquer escrita.
+-- Gravação em lote da contagem: observação atrasada nunca sobrescreve a mais nova.
+CREATE FUNCTION public.save_meta_guard_streaks(p_rows jsonb)
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+  INSERT INTO public.meta_guard_streaks AS s
+    SELECT * FROM jsonb_populate_recordset(NULL::public.meta_guard_streaks, p_rows)
+  ON CONFLICT (connection_id) DO UPDATE SET
+    down_id = excluded.down_id, streak = excluded.streak, confirmed_at = excluded.confirmed_at, stale = excluded.stale,
+    armed_at = excluded.armed_at, outage_started_at = excluded.outage_started_at,
+    last_disconnect_at = excluded.last_disconnect_at, last_result = excluded.last_result, updated_at = excluded.updated_at
+  WHERE s.updated_at <= excluded.updated_at AND s.organization_id = excluded.organization_id
+$$;
+
+-- Só para o passivo retido (quedas já existentes na ativação). Queda nova não passa por aprovação.
 CREATE FUNCTION public.meta_guard_approve_intent(p_intent_id uuid, p_approver text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
@@ -175,18 +189,11 @@ BEGIN
   RETURN FOUND;
 END $$;
 
--- Rearmar o disjuntor NÃO libera as intenções retidas.
-CREATE FUNCTION public.meta_guard_clear_breaker(p_organization_id uuid)
-RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
-  UPDATE public.meta_guard_settings SET breaker_tripped_at = NULL, breaker_reason = NULL
-   WHERE organization_id = p_organization_id
-$$;
-
 REVOKE ALL ON FUNCTION public.set_meta_guard_token(uuid, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.get_meta_guard_token(uuid, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.meta_guard_approve_intent(uuid, text) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.meta_guard_clear_breaker(uuid) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.save_meta_guard_streaks(jsonb) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.set_meta_guard_token(uuid, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.get_meta_guard_token(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.meta_guard_approve_intent(uuid, text) TO service_role;
-GRANT EXECUTE ON FUNCTION public.meta_guard_clear_breaker(uuid) TO service_role;
+GRANT EXECUTE ON FUNCTION public.save_meta_guard_streaks(jsonb) TO service_role;

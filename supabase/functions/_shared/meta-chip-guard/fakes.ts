@@ -2,12 +2,11 @@
 import type { ChipCode, InstanceRef } from "./match.ts";
 import { MetaError, type MetaClient, type MetaObject } from "./meta-client.ts";
 import type { Streak } from "./streak.ts";
-import type { Action, AdAccount, CampaignLink, EpisodeRef, GuardStore, Intent, Notification, Settings } from "./types.ts";
+import type { Action, AdAccount, CampaignLink, GuardStore, Intent, Notification, Settings } from "./types.ts";
 
 export class MemStore implements GuardStore {
   settings = new Map<string, Settings>();
   streaks = new Map<string, Streak>();
-  episodes: (EpisodeRef & { organization_id: string })[] = [];
   instances: (InstanceRef & { organization_id: string })[] = [];
   codes: (ChipCode & { organization_id: string })[] = [];
   accounts: (AdAccount & { organization_id: string })[] = [];
@@ -24,29 +23,33 @@ export class MemStore implements GuardStore {
   listOrganizations() { return Promise.resolve([...this.settings.keys()]); }
   patchSettings(o: string, p: Partial<Settings>) { this.settings.set(o, { ...this.settings.get(o)!, ...p }); return Promise.resolve(); }
   getStreak(c: string) { return Promise.resolve(this.copy(this.streaks.get(c) ?? null)); }
-  saveStreak(s: Streak) { this.streaks.set(s.connection_id, this.copy(s)); return Promise.resolve(); }
-  latestEpisode(c: string) { return Promise.resolve(this.copy(this.episodes.filter((e) => e.connection_id === c).at(-1) ?? null)); }
-  getEpisode(id: string) { return Promise.resolve(this.copy(this.episodes.find((e) => e.id === id) ?? null)); }
-  recentDisconnects(o: string, since: Date) {
-    return Promise.resolve([...new Set(this.episodes
-      .filter((e) => e.organization_id === o && Date.parse(e.suspected_at) >= since.getTime() && e.close_reason !== "cancelled_recovered")
-      .map((e) => e.connection_id))]);
+  listStreaks(o: string) { return Promise.resolve(this.copy([...this.streaks.values()].filter((s) => s.organization_id === o))); }
+  saveStreaks(rows: Streak[]) {
+    for (const s of rows) {
+      const cur = this.streaks.get(s.connection_id);
+      if (!cur || cur.updated_at <= s.updated_at) this.streaks.set(s.connection_id, this.copy(s));
+    }
+    return Promise.resolve();
   }
   listInstances(o: string) { return Promise.resolve(this.copy(this.instances.filter((i) => i.organization_id === o))); }
   listChipCodes(o: string) { return Promise.resolve(this.copy(this.codes.filter((i) => i.organization_id === o))); }
   listAccounts(o: string) { return Promise.resolve(this.copy(this.accounts.filter((i) => i.organization_id === o))); }
   getAccountToken(_o: string, a: string) { return Promise.resolve(this.tokens.get(a) ?? null); }
+  blockAccount(o: string, a: string, until: string) {
+    this.accounts.find((x) => x.organization_id === o && x.ad_account_id === a)!.blocked_until = until;
+    return Promise.resolve();
+  }
   listLinks(_o: string) { return Promise.resolve(this.copy(this.links)); }
   saveLink(_o: string, l: CampaignLink) { if (!this.links.some((x) => x.campaign_id === l.campaign_id)) this.links.push(this.copy(l)); return Promise.resolve(); }
   createIntent(i: Parameters<GuardStore["createIntent"]>[0]) {
-    const cur = this.intents.find((x) => x.episode_id === i.episode_id && x.generation === i.generation && x.dry_run === i.dry_run);
+    const cur = this.intents.find((x) => x.episode_id === i.episode_id && x.dry_run === i.dry_run);
     if (cur) return Promise.resolve({ created: false, intent: this.copy(cur) });
     const intent: Intent = { ...i, id: this.id("intent"), version: 0, attempts: 0, approved_at: null, created_at: new Date(this.seq).toISOString() };
     this.intents.push(intent);
     return Promise.resolve({ created: true, intent: this.copy(intent) });
   }
-  openIntents(c: string) {
-    return Promise.resolve(this.copy(this.intents.filter((i) => i.connection_id === c && ["pending", "enforcing", "held", "blocked", "failed"].includes(i.status))));
+  listOpenIntents(o: string) {
+    return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && ["pending", "enforcing", "held", "blocked"].includes(i.status))));
   }
   listIntentsByStatus(o: string, s: Intent["status"][]) { return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && s.includes(i.status)))); }
   claimIntent(i: Intent, now: Date, lease: number) { return this.updateIntent(i, { next_attempt_at: new Date(now.getTime() + lease).toISOString() }); }

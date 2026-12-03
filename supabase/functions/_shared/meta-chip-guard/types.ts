@@ -1,15 +1,15 @@
 import type { ChipCode, InstanceRef } from "./match.ts";
 import type { Streak } from "./streak.ts";
 
-export type IntentStatus = "pending" | "enforcing" | "held" | "blocked" | "failed" | "cancelled" | "recovered";
+export type IntentStatus = "pending" | "enforcing" | "held" | "blocked" | "cancelled" | "recovered";
 
 export interface Intent {
   id: string;
   organization_id: string;
   connection_id: string;
   ad_code: string | null;
+  /** identificador da queda (down_id da contagem) */
   episode_id: string;
-  generation: number;
   dry_run: boolean;
   status: IntentStatus;
   status_reason: string | null;
@@ -22,8 +22,8 @@ export interface Intent {
 
 export type NewIntent = Omit<Intent, "id" | "version" | "created_at" | "attempts" | "approved_at">;
 
-export type ActionResult =
-  | "planned" | "paused" | "already_paused" | "unconfirmed" | "retry" | "failed" | "dry_run" | "blocked" | "conflict" | "abandoned";
+/** Não existe resultado "desisti": o que não foi pausado continua em retry. */
+export type ActionResult = "planned" | "paused" | "already_paused" | "unconfirmed" | "retry" | "dry_run" | "abandoned";
 
 export interface Action {
   id: string;
@@ -48,6 +48,9 @@ export interface Action {
   /** true quando um POST já foi enviado (mesmo sem resposta) */
   write_sent: boolean;
   error_code: string | null;
+  next_attempt_at: string | null;
+  /** (campanha) os conjuntos dela já foram listados */
+  adsets_listed: boolean;
   idempotency_key: string;
   association_source: "name" | "manual";
   run_id: string;
@@ -61,24 +64,16 @@ export type NewAction = Omit<Action, "id">;
 export interface Settings {
   organization_id: string;
   activated_at: string | null;
-  breaker_tripped_at: string | null;
-  breaker_reason: string | null;
-  uazapi_unhealthy_until: string | null;
+  /** chave de emergência lida antes de CADA escrita */
+  writes_enabled: boolean;
   last_heartbeat_at: string | null;
-}
-
-export interface EpisodeRef {
-  id: string;
-  connection_id: string;
-  state: "pending" | "alerted" | "closed";
-  suspected_at: string;
-  recovered_since: string | null;
-  close_reason: string | null;
 }
 
 export interface AdAccount {
   ad_account_id: string;
   name: string;
+  /** limite de requisições/token: não chamar antes disto */
+  blocked_until: string | null;
 }
 
 export interface CampaignLink {
@@ -103,22 +98,22 @@ export interface GuardStore {
   patchSettings(orgId: string, patch: Partial<Settings>): Promise<void>;
 
   getStreak(connectionId: string): Promise<Streak | null>;
-  saveStreak(s: Streak): Promise<void>;
-  latestEpisode(connectionId: string): Promise<EpisodeRef | null>;
-  getEpisode(id: string): Promise<EpisodeRef | null>;
-  /** Conexões distintas com suspeita desde `since` (exclui as já canceladas por recuperação). */
-  recentDisconnects(orgId: string, since: Date): Promise<string[]>;
+  listStreaks(orgId: string): Promise<Streak[]>;
+  /** Em lote; o banco ignora linha mais antiga que a já gravada. */
+  saveStreaks(rows: Streak[]): Promise<void>;
 
   listInstances(orgId: string): Promise<InstanceRef[]>;
   listChipCodes(orgId: string): Promise<ChipCode[]>;
   listAccounts(orgId: string): Promise<AdAccount[]>;
   getAccountToken(orgId: string, accountId: string): Promise<string | null>;
+  blockAccount(orgId: string, accountId: string, until: string): Promise<void>;
   listLinks(orgId: string): Promise<CampaignLink[]>;
   saveLink(orgId: string, link: CampaignLink): Promise<void>;
 
-  /** Idempotente por (episode_id, generation, dry_run). */
+  /** Idempotente por (episode_id, dry_run). */
   createIntent(i: NewIntent): Promise<{ created: boolean; intent: Intent }>;
-  openIntents(connectionId: string): Promise<Intent[]>;
+  /** pending, enforcing, held e blocked */
+  listOpenIntents(orgId: string): Promise<Intent[]>;
   listIntentsByStatus(orgId: string, statuses: IntentStatus[]): Promise<Intent[]>;
   /** Lock por intenção (compare-and-swap em version + prazo). null = outro executor pegou. */
   claimIntent(i: Intent, now: Date, leaseMs: number): Promise<Intent | null>;

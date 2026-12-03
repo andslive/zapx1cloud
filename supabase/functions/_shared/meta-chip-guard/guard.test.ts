@@ -1,19 +1,20 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { processDueEpisodes } from "../connection-alerts/episode.ts";
-import { classifyStatus } from "../connection-alerts/status.ts";
 import { type GuardConfig, loadGuardConfig } from "./config.ts";
 import { runExecutor } from "./executor.ts";
 import { type FakeCampaign, FakeMeta, MemStore } from "./fakes.ts";
 import { campaignCodes, resolveMapping, suggestInstanceCode } from "./match.ts";
 import { createMetaClient, MetaError } from "./meta-client.ts";
-import { probeWithInstanceState } from "./probe.ts";
-import { recordGuardObservations, type Sweep } from "./record.ts";
-import { nextStreak, type ObservationKind, observationFromProbe, type Streak } from "./streak.ts";
+import { recordGuardObservations } from "./record.ts";
+import { nextStreak, type Observation, type ObservationKind, observationFromStatus, type Streak } from "./streak.ts";
 
 const ORG = "org-1";
 const MIN = 60_000;
 const T0 = Date.parse("2026-12-05T12:00:00Z");
 const ACC = ["1486618722098425", "1021757793955471"];
+/** formato observado em chip realmente caído */
+const DOWN = { status: { connected: false, loggedIn: false, resetting: false }, instance: { status: "disconnected", lastDisconnectReason: "401: logged out from another device" } };
+const UP = { status: { connected: true, loggedIn: true, resetting: false }, instance: { status: "connected" } };
 
 function camp(n: number, name: string, over: Partial<FakeCampaign> = {}): FakeCampaign {
   return {
@@ -27,31 +28,37 @@ function world(campaigns: FakeCampaign[], env: Record<string, string> = {}) {
   const meta = new FakeMeta(campaigns);
   const config: GuardConfig = loadGuardConfig((k) => ({ META_CHIP_GUARD_ENABLED: "true", META_CHIP_GUARD_DRY_RUN: "false", ...env })[k]);
   let now = T0;
-  store.settings.set(ORG, {
-    organization_id: ORG, activated_at: new Date(T0 - 60 * MIN).toISOString(), breaker_tripped_at: null,
-    breaker_reason: null, uazapi_unhealthy_until: null, last_heartbeat_at: null,
-  });
-  for (const a of ACC) { store.accounts.push({ organization_id: ORG, ad_account_id: a, name: a }); store.tokens.set(a, "token"); }
+  let seq = 0;
+  store.settings.set(ORG, { organization_id: ORG, activated_at: new Date(T0 - MIN).toISOString(), writes_enabled: true, last_heartbeat_at: null });
+  for (const a of ACC) { store.accounts.push({ organization_id: ORG, ad_account_id: a, name: a, blocked_until: null }); store.tokens.set(a, "token"); }
   const log = () => {};
-  const chip = (id: string, code: string | null, suspectedMinAgo = 6) => {
-    store.instances.push({ organization_id: ORG, id, name: `chip${code}`, phone_number: `55${id}`, archived_at: null, last_real_whatsapp_state: "DISCONNECTED" });
-    if (code) store.codes.push({ organization_id: ORG, connection_id: id, ad_code: code, status: "confirmed" });
-    store.episodes.push({ organization_id: ORG, id: `ep-${id}`, connection_id: id, state: "alerted", suspected_at: new Date(now - suspectedMinAgo * MIN).toISOString(), recovered_since: null, close_reason: null });
-  };
-  const beat = async (probes: [string, ObservationKind, string?][], sweep: Sweep | null = null, advance = 61_000) => {
+  const instance = (id: string) => store.instances.find((i) => i.id === id)!;
+  const beat = async (probes: [string, ObservationKind][], advance = 61_000) => {
     now += advance;
-    await recordGuardObservations({ store, config, now: () => new Date(now), log },
-      probes.map(([c, kind, detail]) => observationFromProbe({ id: c, organization_id: ORG }, { kind, state: detail ?? kind.toUpperCase() }, new Date(now))), sweep);
+    const observations: Observation[] = probes.map(([c, kind]) => {
+      // o heartbeat real também grava o estado no cadastro
+      if (kind !== "inconclusive") instance(c).last_real_whatsapp_state = kind === "connected" ? "CONNECTED" : "DISCONNECTED";
+      return { organization_id: ORG, connection_id: c, kind, detail: kind, at: new Date(now) };
+    });
+    await recordGuardObservations({ store, config, now: () => new Date(now), log, newId: () => `down-${++seq}` }, observations);
+  };
+  /** registra o chip; por padrão o guard já o viu conectado (queda "nova") */
+  const chip = async (id: string, code: string | null, seenConnected = true) => {
+    store.instances.push({ organization_id: ORG, id, name: `chip${code}`, phone_number: `55${id}`, archived_at: null, last_real_whatsapp_state: "CONNECTED" });
+    if (code) store.codes.push({ organization_id: ORG, connection_id: id, ad_code: code, status: "confirmed" });
+    if (seenConnected) await beat([[id, "connected"]], 1000);
   };
   const down = async (id: string, times: number) => { for (let i = 0; i < times; i++) await beat([[id, "disconnected"]]); };
   const run = () => runExecutor({ store, config, now: () => new Date(now), runId: "run", createClient: (_t, w) => meta.client(w), log });
+  /** passa o tempo com o chip ainda caído e roda o executor */
+  const cycle = async (id: string, ms = MIN) => { await beat([[id, "disconnected"]], ms); const r = await run(); return r; };
   const status = (id: string) => meta.find(id)!.status;
-  return { store, meta, config, chip, beat, down, run, status, tick: (ms: number) => { now += ms; }, now: () => now };
+  return { store, meta, config, chip, beat, down, run, cycle, status, tick: (ms: number) => { now += ms; }, now: () => now };
 }
 
 Deno.test("config: desligado e em simulação por padrão; nunca menos de 4 confirmações", () => {
   const c = loadGuardConfig(() => undefined);
-  assertEquals([c.enabled, c.dryRun, c.confirmations, c.massThreshold, c.massWindowMs], [false, true, 4, 4, 10 * MIN]);
+  assertEquals([c.enabled, c.dryRun, c.confirmations], [false, true, 4]);
   assertEquals(loadGuardConfig((k) => ({ META_CHIP_GUARD_CONFIRMATIONS: "1", META_CHIP_GUARD_DRY_RUN: "False" })[k]).confirmations, 4);
   assertEquals(loadGuardConfig((k) => ({ META_CHIP_GUARD_DRY_RUN: "False" })[k]).dryRun, true);
 });
@@ -86,295 +93,194 @@ Deno.test("instâncias: sugestão incerta para canal/new/novo; ambiguidade bloqu
   assertEquals(resolveMapping("a", [], [inst("a", "chip55", "1")]), { ok: false, reason: "no_confirmed_code" });
 });
 
-Deno.test("contagem: timeout, 500, CONNECTING, HIBERNATED e desconhecido interrompem a sequência", () => {
+Deno.test("resposta da UazAPI: só a queda completa e coerente conta", () => {
+  const kind = (body: any, ok = true, http = 200) => observationFromStatus({ id: "c", organization_id: ORG }, ok, http, body, new Date(T0)).kind;
+  assertEquals(kind(DOWN), "disconnected");
+  assertEquals(kind(UP), "connected");
+  const st = (s: object, i: string | undefined = "disconnected") => ({ status: { connected: false, loggedIn: false, resetting: false, ...s }, instance: i ? { status: i } : {} });
+  for (const body of [
+    st({ loggedIn: true }), st({ loggedIn: undefined }), st({ resetting: true }), st({}, "connecting"), st({}, "hibernated"),
+    st({}, "connected"), st({}, "qualquer"), st({}, ""), { instance: { status: "disconnected" } }, { state: "close" }, {},
+  ]) assertEquals(kind(body), "inconclusive", JSON.stringify(body));
+  for (const http of [401, 403, 500, 502]) assertEquals(kind(DOWN, false, http), "inconclusive");
+  const obs = observationFromStatus({ id: "c", organization_id: ORG }, true, 200, DOWN, new Date(T0));
+  assert(obs.detail.includes("instance=DISCONNECTED") && obs.detail.includes("401: logged out"));
+});
+
+Deno.test("anti-oscilação antes da confirmação; depois dela a queda fica travada até CONNECTED", () => {
   let s: Streak | null = null;
   let at = T0;
-  const feed = (kind: ObservationKind, detail: string) => {
-    at += 61_000;
-    s = nextStreak(s, observationFromProbe({ id: "c", organization_id: ORG }, { kind, state: detail }, new Date(at)), "ep");
-    return s.streak;
+  const feed = (kind: ObservationKind, advance = 61_000) => {
+    at += advance;
+    s = nextStreak(s, { organization_id: ORG, connection_id: "c", kind, detail: kind, at: new Date(at) }, 4, () => "d1");
+    return s;
   };
-  assertEquals([feed("disconnected", "DISCONNECTED"), feed("disconnected", "DISCONNECTED"), feed("disconnected", "DISCONNECTED")], [1, 2, 3]);
-  for (const bad of ["timeout", "http_500", "http_401", "http_403", "network_error", "empty_body", "state_CONNECTING", "state_HIBERNATED", "state_UNKNOWN"]) {
-    feed("disconnected", "DISCONNECTED");
-    assertEquals(feed("inconclusive", bad), 0, bad);
-  }
+  feed("connected");
+  for (let i = 0; i < 3; i++) feed("disconnected");
+  assertEquals([s!.streak, s!.confirmed_at], [3, null]);
+  assertEquals([feed("inconclusive").streak, s!.down_id], [0, null]);
+  for (let i = 0; i < 3; i++) feed("disconnected");
+  assertEquals(feed("disconnected", 10_000).streak, 3, "consulta repetida não conta");
+  assert(feed("disconnected").confirmed_at);
+  assertEquals([feed("inconclusive").streak, !!s!.confirmed_at, s!.down_id], [0, true, "d1"]);
+  assertEquals(feed("disconnected", 20 * MIN).stale, true, "lacuna longa exige reconfirmar");
+  for (let i = 0; i < 3; i++) feed("disconnected");
+  assertEquals(s!.stale, false);
+  assertEquals([feed("connected").down_id, s!.confirmed_at], [null, null]);
+  const late = { organization_id: ORG, connection_id: "c", kind: "disconnected" as const, detail: "", at: new Date(T0) };
+  assertEquals(nextStreak(s, late, 4, () => "x"), s);
 });
 
-Deno.test("connected=false com instance.status hibernated/connecting/desconhecido não conta para a pausa", async () => {
-  const kindFor = async (instance: unknown) => {
-    let calls = 0;
-    const fetchImpl = (() => { calls++; return Promise.resolve(Response.json({ status: { connected: false }, instance })); }) as typeof fetch;
-    const { result, instanceState } = await probeWithInstanceState("https://u", "t", { fetchImpl });
-    assertEquals(calls, 1, "uma única consulta");
-    const obs = observationFromProbe({ id: "c", organization_id: ORG }, result, new Date(T0), instanceState);
-    return [result.kind, obs.kind];
-  };
-  // o alerta continua enxergando queda; só a pausa é mais estrita
-  assertEquals(await kindFor({ status: "hibernated" }), ["disconnected", "inconclusive"]);
-  assertEquals(await kindFor({ status: "connected" }), ["disconnected", "inconclusive"]);
-  assertEquals(await kindFor({ status: "qualquer" }), ["disconnected", "inconclusive"]);
-  assertEquals(await kindFor({ status: "connecting" }), ["inconclusive", "inconclusive"]);
-  assertEquals(await kindFor({ status: "disconnected" }), ["disconnected", "disconnected"]);
-  assertEquals(await kindFor(undefined), ["disconnected", "disconnected"]);
-  assertEquals(classifyStatus(true, 200, { instance: { status: "hibernated" } }).kind, "inconclusive");
-});
-
-Deno.test("1, 2 ou 3 confirmações não criam intenção; a 4ª cria", async () => {
+Deno.test("1, 2 ou 3 confirmações não criam intenção; a 4ª cria já executável, sem espera nem aprovação", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
+  await w.chip("c81", "81");
   await w.down("c81", 3);
   assertEquals(w.store.intents.length, 0);
   await w.down("c81", 1);
-  assertEquals(w.store.intents.map((i) => i.status), ["pending"]);
+  assertEquals(w.store.intents.map((i) => [i.status, i.next_attempt_at]), [["pending", new Date(w.now()).toISOString()]]);
+  await w.run();
+  assertEquals(w.meta.writes, ["900001", "700001"]);
 });
 
-Deno.test("pausa: campanhas primeiro, conjuntos pelo campaign_id, nada além do código exato", async () => {
+Deno.test("pausa: todas as campanhas de todos os chips antes dos conjuntos; só o código exato", async () => {
   const w = world([
     camp(1, "CHIP81-a"), camp(2, "CHIP81 — Cópia", { account: ACC[1] }), camp(3, "CHIP8-x"), camp(4, "CHIP810-x"),
-    camp(5, "CBO sem chip"), camp(6, "CHIP81 e CHIP12"), camp(7, "CHIP81-pausada", { status: "PAUSED" }),
+    camp(5, "CBO sem chip"), camp(6, "CHIP81 e CHIP12"), camp(7, "CHIP81-pausada", { status: "PAUSED" }), camp(8, "CHIP90-a"),
   ]);
-  w.chip("c81", "81");
-  await w.down("c81", 4);
-  const r = await w.run();
-  assertEquals(w.meta.writes, ["900001", "900002", "700001", "700002"]);
-  assertEquals(r.writes, 4);
+  await w.chip("c81", "81");
+  await w.chip("c90", "90");
+  for (let i = 0; i < 4; i++) await w.beat([["c81", "disconnected"], ["c90", "disconnected"]]);
+  await w.run();
+  assertEquals(w.meta.writes, ["900001", "900002", "900008", "700001", "700002", "700008"]);
   for (const id of ["900003", "900004", "900005", "900006", "700007"]) assertEquals(w.status(id), "ACTIVE", id);
-  assertEquals(w.store.intents[0].status, "enforcing");
-  assertEquals(w.store.actions.every((a) => a.result === "paused" && a.status_before === "ACTIVE" && a.status_confirmed === "PAUSED"), true);
-  assertEquals(w.store.notifications.filter((n) => n.kind === "paused").length, 1);
-  assertEquals(w.store.notifications.filter((n) => n.kind === "ambiguous_mapping").length, 1);
+  assert(w.store.actions.every((a) => a.result === "paused" && a.status_before === "ACTIVE" && a.status_confirmed === "PAUSED"));
+  assertEquals(w.store.notifications.filter((n) => n.kind === "paused").length, 2);
+});
+
+Deno.test("muitos chips ao mesmo tempo: todos pausados; só há alerta", async () => {
+  const ids = ["81", "82", "83", "84", "85", "86"];
+  const w = world(ids.map((n, i) => camp(i + 1, `CHIP${n}-a`)));
+  for (const n of ids) await w.chip(n, n);
+  for (let i = 0; i < 4; i++) await w.beat(ids.map((n) => [n, "disconnected"]));
+  await w.run();
+  assertEquals(w.meta.writes.length, 12);
+  assert(w.store.notifications.some((n) => n.kind === "mass_disconnect"));
+});
+
+Deno.test("UazAPI sem resposta para a maioria: não conta como queda, avisa e não bloqueia quem está comprovadamente caído", async () => {
+  const ids = ["81", "82", "83", "84", "85", "86"];
+  const w = world(ids.map((n, i) => camp(i + 1, `CHIP${n}-a`)));
+  for (const n of ids) await w.chip(n, n);
+  for (let i = 0; i < 4; i++) await w.beat(ids.map((n) => [n, n === "81" ? "disconnected" : "inconclusive"]));
+  await w.run();
+  assertEquals(w.meta.writes, ["900001", "700001"]);
+  assertEquals(w.store.intents.length, 1);
+  assert(w.store.notifications.some((n) => n.kind === "uazapi_unhealthy"));
 });
 
 Deno.test("já pausados não são tocados nem registrados como nossos", async () => {
   const c = camp(1, "CHIP81-a");
   c.adsets.push({ id: "700099", name: "antigo", status: "PAUSED" });
   const w = world([c]);
-  w.chip("c81", "81");
+  await w.chip("c81", "81");
   await w.down("c81", 4);
   await w.run();
   assert(!w.meta.writes.includes("700099"));
   assert(!w.store.actions.some((a) => a.object_id === "700099"));
 });
 
-Deno.test("chip segue caído: sem escritas repetidas", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
+Deno.test("campanha pausada por terceiros antes da proteção: conjuntos dela ficam como estão", async () => {
+  const w = world([camp(1, "CHIP81-a", { status: "PAUSED" })]);
+  await w.chip("c81", "81");
   await w.down("c81", 4);
   await w.run();
-  const writes = w.meta.writes.length;
-  for (let i = 0; i < 3; i++) { await w.beat([["c81", "disconnected"]], null, 2 * MIN); w.tick(4 * MIN); await w.beat([["c81", "disconnected"]]); await w.run(); }
-  assertEquals(w.meta.writes.length, writes);
+  assertEquals(w.meta.writes, []);
 });
 
-Deno.test("reativação é pausada de novo e notificada; disputa repetida vira alerta crítico e para", async () => {
-  const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
-  w.chip("c81", "81");
+Deno.test("chip segue caído: sem escritas repetidas; inconclusivo depois de confirmado não desliga a proteção", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
   await w.down("c81", 4);
   await w.run();
-  const cycle = async () => { w.meta.find("900001")!.status = "ACTIVE"; w.tick(6 * MIN); await w.beat([["c81", "disconnected"]]); await w.run(); };
-  await cycle();
+  for (let i = 0; i < 3; i++) await w.cycle("c81");
+  assertEquals(w.meta.writes.length, 2);
+  w.meta.find("900001")!.status = "ACTIVE";
+  await w.beat([["c81", "inconclusive"]]);
+  await w.run();
   assertEquals(w.status("900001"), "PAUSED");
-  assertEquals(w.store.actions.at(-1)!.kind, "repause");
+});
+
+Deno.test("re-pausa não tem limite; depois de 3 em 60 min alerta crítico e continua", async () => {
+  const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  await w.run();
+  for (let i = 0; i < 8; i++) {
+    w.meta.find("900001")!.status = "ACTIVE";
+    await w.cycle("c81");
+    assertEquals(w.status("900001"), "PAUSED", `reativação ${i + 1}`);
+  }
+  assertEquals(w.meta.writes.length, 9);
   assert(w.store.notifications.some((n) => n.kind === "reactivation"));
-  await cycle(); await cycle(); await cycle();
-  assertEquals(w.meta.writes.length, 4, "1 pausa + 3 re-pausas; a 4ª reativação não é disputada");
-  assertEquals(w.status("900001"), "ACTIVE");
   assert(w.store.notifications.some((n) => n.kind === "conflict"));
-  await cycle();
-  assertEquals(w.meta.writes.length, 4);
 });
 
 Deno.test("conjunto reativado sob campanha pausada também é pausado de novo", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
+  await w.chip("c81", "81");
   await w.down("c81", 4);
   await w.run();
   w.meta.find("700001")!.status = "ACTIVE";
-  w.tick(6 * MIN); await w.beat([["c81", "disconnected"]]); await w.run();
+  await w.cycle("c81");
   assertEquals(w.status("700001"), "PAUSED");
 });
 
-Deno.test("reconexão cancela pendente; após pausar só avisa e nunca reativa", async () => {
-  const a = world([camp(1, "CHIP81-a")]);
-  a.chip("c81", "81");
-  await a.down("c81", 4);
-  await a.beat([["c81", "connected"]]);
-  await a.run();
-  assertEquals([a.store.intents[0].status, a.meta.writes.length], ["cancelled", 0]);
-
-  const b = world([camp(1, "CHIP81-a")]);
-  b.chip("c81", "81");
-  await b.down("c81", 4);
-  await b.run();
-  await b.beat([["c81", "connected"]]);
-  await b.run(); await b.run();
-  assertEquals(b.status("900001"), "PAUSED");
-  assertEquals(b.meta.writes.length, 2);
-  assertEquals(b.store.notifications.filter((n) => n.kind === "reconnected").length, 1);
-});
-
-Deno.test("revalidação: reconexão registrada entre a intenção e a execução, ou evidência velha, impede escrita", async () => {
+Deno.test("falha da Meta nunca é abandonada: alerta crítico, backoff até 5 min e conclui quando voltar", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  await w.down("c81", 4);
-  w.tick(6 * MIN); // heartbeat parado
-  await w.run();
-  assertEquals(w.meta.writes.length, 0);
-  await w.beat([["c81", "inconclusive", "timeout"]]);
-  await w.run();
-  assertEquals(w.meta.writes.length, 0);
-});
-
-Deno.test("reconexão no meio da execução interrompe as escritas seguintes", async () => {
-  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b")]);
-  w.chip("c81", "81");
-  await w.down("c81", 4);
-  const real = w.meta.client(true);
-  await runExecutor({
-    store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
-    createClient: () => ({ ...real, pause: async (id) => { await real.pause(id); await w.beat([["c81", "connected"]], null, 1000); } }),
-  });
-  assertEquals(w.meta.writes, ["900001"]);
-  await w.run();
-  assertEquals(w.meta.writes, ["900001"]);
-  assert(w.store.notifications.some((n) => n.kind === "reconnected"));
-});
-
-Deno.test("disjuntor: 4 chips distintos em 10 min suspendem; repetição do mesmo chip não conta", async () => {
-  const one = world([camp(1, "CHIP81-a")]);
-  one.chip("c81", "81");
-  await one.down("c81", 12);
-  assertEquals(one.store.settings.get(ORG)!.breaker_tripped_at, null);
-
-  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP82-a")]);
-  for (const n of ["81", "82", "83", "84"]) w.chip(`c${n}`, n, 2);
-  for (let i = 0; i < 4; i++) await w.beat(["81", "82", "83", "84"].map((n) => [`c${n}`, "disconnected"]));
-  await w.run();
-  assert(w.store.settings.get(ORG)!.breaker_tripped_at);
-  assertEquals(w.meta.writes.length, 0);
-  assertEquals(w.store.intents.map((i) => i.status), ["held", "held", "held", "held"]);
-  assertEquals(w.store.notifications.filter((n) => n.kind === "circuit_breaker").length, 1);
-
-  // rearmar não libera o acumulado
-  await w.store.patchSettings(ORG, { breaker_tripped_at: null });
-  w.tick(15 * MIN);
-  await w.beat([["c81", "disconnected"]]);
-  await w.run();
-  assertEquals(w.meta.writes.length, 0);
-  // aprovação individual + revalidação libera só aquela
-  const held = w.store.intents.find((i) => i.connection_id === "c81")!;
-  Object.assign(held, { status: "pending", approved_at: new Date(w.now()).toISOString(), next_attempt_at: new Date(w.now()).toISOString() });
-  for (let i = 0; i < 4; i++) await w.beat([["c81", "disconnected"]]);
-  await w.run();
-  assertEquals(w.meta.writes, ["900001", "700001"]);
-});
-
-Deno.test("disjuntor conta também as quedas vistas na varredura principal", async () => {
-  const w = world([]);
-  const newly = ["a", "b", "c", "d"].map((connection_id) => ({ organization_id: ORG, connection_id }));
-  await w.beat([], { ok: 10, failed: 0, newlyDisconnected: newly });
-  assert(w.store.settings.get(ORG)!.breaker_tripped_at);
-});
-
-Deno.test("UazAPI instável na varredura: suspende temporariamente", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  await w.down("c81", 3);
-  await w.beat([["c81", "disconnected"]], { ok: 2, failed: 20, newlyDisconnected: [] });
-  await w.run();
-  assertEquals(w.meta.writes.length, 0);
-  assertEquals(w.store.intents[0].status, "pending");
-});
-
-Deno.test("passivo (queda anterior à ativação) fica retido, sem pausa em lote", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81", 600);
-  await w.down("c81", 8);
-  await w.run();
-  assertEquals(w.store.intents.map((i) => [i.status, i.status_reason]), [["held", "backlog"]]);
-  assertEquals(w.meta.writes.length, 0);
-});
-
-Deno.test("sem código confirmado: bloqueado e avisado", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", null);
-  await w.down("c81", 6);
-  await w.run();
-  assertEquals(w.store.intents.map((i) => i.status), ["blocked"]);
-  assertEquals(w.meta.writes.length, 0);
-});
-
-Deno.test("DRY_RUN: lista o que pausaria e não envia escrita nem aviso", async () => {
-  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b", { account: ACC[1] })], { META_CHIP_GUARD_DRY_RUN: "true" });
-  w.chip("c81", "81");
-  await w.down("c81", 4);
-  const r = await w.run();
-  assertEquals(r.plan.map((a) => a.object_id).sort(), ["700001", "700002", "900001", "900002"]);
-  w.tick(6 * MIN); await w.beat([["c81", "disconnected"]]); await w.run();
-  assertEquals([w.meta.writes.length, w.store.actions.length, w.store.notifications.length], [0, 4, 0]);
-  // desligar a simulação não executa as intenções simuladas, nem cria pausa real para o chip já caído
-  w.config.dryRun = false;
-  w.tick(6 * MIN); await w.run();
-  await w.down("c81", 6); await w.run();
-  assertEquals(w.meta.writes.length, 0);
-  assertEquals(w.store.intents.filter((i) => !i.dry_run).map((i) => [i.status, i.status_reason]), [["held", "backlog"]]);
-});
-
-Deno.test("desligado: nada é registrado nem executado", async () => {
-  const w = world([camp(1, "CHIP81-a")], { META_CHIP_GUARD_ENABLED: "false" });
-  w.chip("c81", "81");
-  await w.down("c81", 8);
-  await w.run();
-  assertEquals([w.store.streaks.size, w.store.intents.length, w.meta.writes.length, w.meta.reads], [0, 0, 0, 0]);
-});
-
-Deno.test("falha parcial não é sucesso; retry com backoff completa depois; falha nos conjuntos não impede a campanha", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  w.meta.failPause.set("700001", [new MetaError("transient", "timeout")]);
+  await w.chip("c81", "81");
+  w.meta.failPause.set("900001", Array.from({ length: 25 }, () => new MetaError("permission", "200")));
   await w.down("c81", 4);
   await w.run();
-  assertEquals(w.status("900001"), "PAUSED");
-  assertEquals(w.store.actions.find((a) => a.object_id === "700001")!.result, "retry");
-  assertEquals(w.store.intents[0].status, "pending");
+  assertEquals([w.status("900001"), w.status("700001")], ["ACTIVE", "PAUSED"]);
+  assertEquals(w.store.intents[0].status_reason, "unprotected");
+  assert(w.store.notifications.some((n) => n.kind === "unprotected" && n.message.includes("possivelmente gastando")));
   assert(!w.store.notifications.some((n) => n.kind === "paused"));
-  w.tick(90_000); await w.beat([["c81", "disconnected"]]); await w.run();
-  assertEquals([w.status("700001"), w.store.intents[0].status], ["PAUSED", "enforcing"]);
-
-  const x = world([camp(1, "CHIP81-a")]);
-  x.chip("c81", "81");
-  x.meta.failAdSets = new MetaError("transient", "500");
-  await x.down("c81", 4);
-  await x.run();
-  assertEquals([x.status("900001"), x.status("700001"), x.store.intents[0].status], ["PAUSED", "ACTIVE", "pending"]);
-  x.meta.failAdSets = null;
-  x.tick(90_000); await x.beat([["c81", "disconnected"]]); await x.run();
-  assertEquals(x.status("700001"), "PAUSED");
+  for (let i = 0; i < 25; i++) await w.cycle("c81", 5 * MIN);
+  assert(w.store.actions[0].attempts >= 25);
+  assertEquals(w.status("900001"), "PAUSED");
+  assert(w.store.notifications.some((n) => n.kind === "paused"));
 });
 
-Deno.test("retry é limitado", async () => {
-  const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
-  w.chip("c81", "81");
-  w.meta.failPause.set("900001", Array.from({ length: 20 }, () => new MetaError("transient", "500")));
-  await w.down("c81", 4);
-  for (let i = 0; i < 12; i++) { await w.run(); w.tick(17 * MIN); for (let k = 0; k < 4; k++) await w.beat([["c81", "disconnected"]]); }
-  assertEquals(w.store.actions[0].result, "failed");
-  assertEquals(w.store.actions[0].attempts, w.config.maxAttempts);
-});
-
-Deno.test("limite de requisições respeita o prazo informado pela Meta", async () => {
+Deno.test("limite de requisições: não chama a conta antes do prazo da Meta, depois pausa", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  w.meta.failPause.set("900001", [new MetaError("rate_limit", "80004", 20 * MIN)]);
+  w.store.accounts.splice(1); // o limite é por conta: a outra continua sendo consultada
+  await w.chip("c81", "81");
+  w.meta.failPause.set("900001", [new MetaError("rate_limit", "80004", 8 * MIN)]);
   await w.down("c81", 4);
   await w.run();
-  assert(Date.parse(w.store.intents[0].next_attempt_at!) >= w.now() + 20 * MIN);
+  const reads = w.meta.reads;
+  await w.cycle("c81", 3 * MIN);
+  assertEquals([w.meta.reads - reads, w.status("900001")], [0, "ACTIVE"]);
+  await w.cycle("c81", 6 * MIN);
+  await w.cycle("c81");
+  assertEquals(w.status("900001"), "PAUSED");
 });
 
-Deno.test("token inválido: avisa, nada é marcado como pausado e o registro do heartbeat segue", async () => {
+Deno.test("falha ao listar conjuntos não impede a campanha e é refeita", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
+  await w.chip("c81", "81");
+  w.meta.failAdSets = new MetaError("transient", "500");
+  await w.down("c81", 4);
+  await w.run();
+  assertEquals([w.status("900001"), w.status("700001"), w.store.intents[0].status], ["PAUSED", "ACTIVE", "pending"]);
+  w.meta.failAdSets = null;
+  await w.cycle("c81");
+  assertEquals(w.status("700001"), "PAUSED");
+});
+
+Deno.test("token inválido: avisa, nada é marcado como pausado e a contagem segue", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
   w.meta.failAll = new MetaError("token", "190");
   await w.down("c81", 4);
   await w.run();
@@ -384,9 +290,145 @@ Deno.test("token inválido: avisa, nada é marcado como pausado e o registro do 
   assertEquals(w.store.streaks.get("c81")!.streak, 5);
 });
 
+Deno.test("orçamento de tempo esgotado: continua na execução seguinte, sem teto de escritas", async () => {
+  const w = world(Array.from({ length: 9 }, (_, i) => camp(i + 1, `CHIP81-${i}`, { adsets: [] })));
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  w.config.runBudgetMs = 0;
+  await w.run();
+  assertEquals(w.meta.writes.length, 0);
+  w.config.runBudgetMs = 60_000;
+  await w.cycle("c81");
+  assertEquals(w.meta.writes.length, 9);
+});
+
+Deno.test("reconexão cancela pendente; após pausar lista campanhas e conjuntos e nunca reativa", async () => {
+  const a = world([camp(1, "CHIP81-a")]);
+  await a.chip("c81", "81");
+  await a.down("c81", 4);
+  await a.beat([["c81", "connected"]]);
+  await a.run();
+  assertEquals(a.meta.writes.length, 0);
+
+  const b = world([camp(1, "CHIP81-a")]);
+  await b.chip("c81", "81");
+  await b.down("c81", 4);
+  await b.run();
+  await b.beat([["c81", "connected"]]);
+  await b.run(); await b.run();
+  b.meta.find("900001")!.status = "ACTIVE"; // religada pelo dono
+  await b.beat([["c81", "connected"]]); await b.run();
+  assertEquals([b.status("900001"), b.status("700001"), b.meta.writes.length], ["ACTIVE", "PAUSED", 2]);
+  const msgs = b.store.notifications.filter((n) => n.kind === "reconnected");
+  assertEquals(msgs.length, 1);
+  assert(msgs[0].message.includes("900001") && msgs[0].message.includes("700001"));
+});
+
+Deno.test("heartbeat parado: sem evidência recente não há escrita", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  w.tick(11 * MIN);
+  await w.run();
+  assertEquals(w.meta.writes.length, 0);
+});
+
+Deno.test("chave de emergência no banco interrompe imediatamente, no meio da execução", async () => {
+  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const real = w.meta.client(true);
+  await runExecutor({
+    store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
+    createClient: () => ({ ...real, pause: async (id) => { await real.pause(id); await w.store.patchSettings(ORG, { writes_enabled: false }); } }),
+  });
+  assertEquals(w.meta.writes, ["900001"]);
+});
+
+Deno.test("reconexão no meio da execução interrompe as escritas seguintes", async () => {
+  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const real = w.meta.client(true);
+  await runExecutor({
+    store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
+    createClient: () => ({ ...real, pause: async (id) => { await real.pause(id); await w.beat([["c81", "connected"]], 1000); } }),
+  });
+  assertEquals(w.meta.writes, ["900001"]);
+  await w.run();
+  assertEquals(w.meta.writes, ["900001"]);
+  assert(w.store.notifications.some((n) => n.kind === "reconnected"));
+});
+
+Deno.test("reconexão durante a leitura que antecede o POST, ou já vista no cadastro, impede a escrita", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const real = w.meta.client(true);
+  await runExecutor({
+    store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
+    createClient: () => ({ ...real, getObjects: async (ids) => { const r = await real.getObjects(ids); await w.beat([["c81", "connected"]], 1000); return r; } }),
+  });
+  assertEquals(w.meta.writes, []);
+
+  const x = world([camp(1, "CHIP81-a")]);
+  await x.chip("c81", "81");
+  await x.down("c81", 4);
+  x.store.instances[0].last_real_whatsapp_state = "CONNECTED";
+  await x.run();
+  assertEquals(x.meta.writes, []);
+});
+
+Deno.test("passivo (já caído quando o guard começou a ver) fica retido, sem pausa em lote nem rajada de avisos", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81", false);
+  await w.down("c81", 8);
+  await w.run();
+  assertEquals(w.store.intents.map((i) => [i.status, i.status_reason]), [["held", "backlog"]]);
+  assertEquals([w.meta.writes.length, w.store.notifications.length], [0, 0]);
+});
+
+Deno.test("sem código confirmado: bloqueado e avisado; confirmar o código libera sozinho", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", null);
+  await w.down("c81", 4);
+  await w.run();
+  assertEquals(w.store.intents.map((i) => i.status), ["blocked"]);
+  assert(w.store.notifications.some((n) => n.kind === "ambiguous_mapping"));
+  w.store.codes.push({ organization_id: ORG, connection_id: "c81", ad_code: "81", status: "confirmed" });
+  await w.cycle("c81");
+  assertEquals(w.meta.writes, ["900001", "700001"]);
+});
+
+Deno.test("DRY_RUN: lista o que pausaria, sem escrita; ligar o modo real não pausa em lote o que já estava caído", async () => {
+  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b", { account: ACC[1] })], { META_CHIP_GUARD_DRY_RUN: "true" });
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const r = await w.run();
+  assertEquals(r.plan.map((a) => a.object_id).sort(), ["700001", "700002", "900001", "900002"]);
+  await w.cycle("c81", 6 * MIN);
+  assertEquals([w.meta.writes.length, w.store.actions.length, w.store.notifications.length], [0, 4, 0]);
+  w.config.dryRun = false;
+  await w.down("c81", 6); await w.run();
+  assertEquals(w.meta.writes.length, 0);
+  assertEquals(w.store.intents.filter((i) => !i.dry_run).map((i) => [i.status, i.status_reason]), [["held", "backlog"]]);
+  // próxima queda do mesmo chip já é automática
+  await w.beat([["c81", "connected"]]);
+  await w.down("c81", 4); await w.run();
+  assertEquals(w.meta.writes.length, 4);
+});
+
+Deno.test("desligado: nada é registrado nem executado", async () => {
+  const w = world([camp(1, "CHIP81-a")], { META_CHIP_GUARD_ENABLED: "false" });
+  await w.chip("c81", "81");
+  await w.down("c81", 8);
+  await w.run();
+  assertEquals([w.store.streaks.size, w.store.intents.length, w.meta.writes.length, w.meta.reads], [0, 0, 0, 0]);
+});
+
 Deno.test("execuções concorrentes não duplicam pausa nem registro", async () => {
   const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
+  await w.chip("c81", "81");
   await w.down("c81", 4);
   await Promise.all([w.run(), w.run(), w.run()]);
   assertEquals(w.meta.writes, ["900001", "700001"]);
@@ -447,52 +489,38 @@ Deno.test("cliente Meta: classifica erros e filtra conjuntos de outra campanha",
   assertEquals(sets.map((s) => s.id), ["1"]);
 });
 
-Deno.test("tentativas esgotadas em um item: nunca anuncia pausa confirmada", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  w.meta.failPause.set("700001", Array.from({ length: 20 }, () => new MetaError("permission", "200")));
+
+Deno.test("campanha pausada por terceiros e religada durante a queda: pausada com os conjuntos", async () => {
+  const w = world([camp(1, "CHIP81-a", { status: "PAUSED" })]);
+  await w.chip("c81", "81");
   await w.down("c81", 4);
-  for (let i = 0; i < 8; i++) { await w.run(); w.tick(17 * MIN); for (let k = 0; k < 4; k++) await w.beat([["c81", "disconnected"]]); }
-  assertEquals(w.status("900001"), "PAUSED");
-  assertEquals(w.store.actions.find((a) => a.object_id === "700001")!.result, "failed");
-  assert(!w.store.notifications.some((n) => n.kind === "paused"));
-  assert(w.store.notifications.some((n) => n.message.includes("Pausa incompleta")));
-  assertEquals(w.store.intents[0].status_reason, "partial_failure");
-});
-
-Deno.test("observação atrasada não sobrescreve a mais nova; o instance.status fica gravado", () => {
-  const conn = { id: "c", organization_id: ORG };
-  const up = nextStreak(null, observationFromProbe(conn, { kind: "connected", state: "CONNECTED" }, new Date(T0 + MIN)), "ep");
-  const late = observationFromProbe(conn, { kind: "disconnected", state: "DISCONNECTED" }, new Date(T0), "disconnected");
-  assertEquals(nextStreak(up, late, "ep"), up);
-  assertEquals(nextStreak(null, late, "ep").last_result, "disconnected:DISCONNECTED/instance=DISCONNECTED");
-});
-
-Deno.test("reconexão durante a leitura que antecede o POST, ou já vista no cadastro, impede a escrita", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.chip("c81", "81");
-  await w.down("c81", 4);
-  const real = w.meta.client(true);
-  await runExecutor({
-    store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
-    createClient: () => ({ ...real, getObjects: async (ids) => { const r = await real.getObjects(ids); await w.beat([["c81", "connected"]], null, 1000); return r; } }),
-  });
-  assertEquals(w.meta.writes, []);
-
-  const x = world([camp(1, "CHIP81-a")]);
-  x.chip("c81", "81");
-  await x.down("c81", 4);
-  x.store.instances[0].last_real_whatsapp_state = "CONNECTED";
-  await x.run();
-  assertEquals(x.meta.writes, []);
-});
-
-Deno.test("queda antiga que só agora completa as 4 confirmações (função religada) fica retida", async () => {
-  const w = world([camp(1, "CHIP81-a")]);
-  w.store.settings.get(ORG)!.activated_at = new Date(T0 - 48 * 60 * MIN).toISOString();
-  w.chip("c81", "81", 24 * 60);
-  await w.down("c81", 6);
   await w.run();
-  assertEquals(w.store.intents.map((i) => i.status), ["held"]);
-  assertEquals(w.meta.writes.length, 0);
+  w.meta.find("900001")!.status = "ACTIVE";
+  await w.cycle("c81");
+  assertEquals([w.status("900001"), w.status("700001")], ["PAUSED", "PAUSED"]);
+});
+
+Deno.test("POST sem resposta seguido de reconexão fica como resultado desconhecido, não como abandonado", async () => {
+  const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
+  await w.chip("c81", "81");
+  w.meta.failPause.set("900001", [new MetaError("transient", "timeout")]);
+  await w.down("c81", 4);
+  await w.run();
+  await w.beat([["c81", "connected"]]);
+  await w.run();
+  assertEquals(w.store.actions[0].result, "unconfirmed");
+  assert(w.store.notifications.find((n) => n.kind === "reconnected")!.message.includes("SEM confirmação"));
+});
+
+Deno.test("chave desligada durante o registro prévio ao POST impede o envio", async () => {
+  const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const update = w.store.updateAction.bind(w.store);
+  w.store.updateAction = async (id, patch) => {
+    if (patch.write_sent) await w.store.patchSettings(ORG, { writes_enabled: false });
+    return update(id, patch);
+  };
+  await w.run();
+  assertEquals([w.meta.writes.length, w.store.actions[0].write_sent], [0, false]);
 });

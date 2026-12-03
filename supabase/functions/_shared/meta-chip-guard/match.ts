@@ -43,7 +43,13 @@ export interface ChipCode {
 
 export type Mapping = { ok: true; code: string } | { ok: false; reason: string };
 
-export function resolveMapping(connectionId: string, codes: ChipCode[], instances: InstanceRef[]): Mapping {
+export function resolveMapping(
+  connectionId: string,
+  codes: ChipCode[],
+  instances: InstanceRef[],
+  /** conectadas segundo as observações do próprio guard (o cadastro erra em respostas inconclusivas) */
+  connectedByGuard: Set<string> = new Set(),
+): Mapping {
   const self = instances.find((i) => i.id === connectionId);
   if (!self || self.archived_at) return { ok: false, reason: "instance_archived_or_missing" };
   const own = codes.find((c) => c.connection_id === connectionId);
@@ -51,7 +57,9 @@ export function resolveMapping(connectionId: string, codes: ChipCode[], instance
   if (codes.some((c) => c.connection_id !== connectionId && c.status === "confirmed" && c.ad_code === own.ad_code)) {
     return { ok: false, reason: "code_shared_by_instances" };
   }
-  const connected = instances.filter((i) => i.id !== connectionId && !i.archived_at && i.last_real_whatsapp_state === "CONNECTED");
+  const connected = instances.filter((i) =>
+    i.id !== connectionId && !i.archived_at && (i.last_real_whatsapp_state === "CONNECTED" || connectedByGuard.has(i.id))
+  );
   if (self.phone_number && connected.some((i) => i.phone_number === self.phone_number)) {
     return { ok: false, reason: "same_phone_connected" };
   }

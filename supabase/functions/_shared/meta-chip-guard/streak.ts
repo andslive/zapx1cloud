@@ -1,9 +1,13 @@
 /**
- * Contagem de confirmações para PAUSA, independente da contagem do ALERTA (que não muda).
- * Só resposta explícita de desconexão soma; inconclusiva zera; conectada zera e inicia nova geração.
+ * Contagem de confirmações para PAUSA, independente do ALERTA (que não muda).
+ * Anti-oscilação só ANTES da confirmação; depois de confirmada, a queda fica travada até uma resposta CONNECTED.
  */
-export const MIN_SPACING_MS = 59_000;
+import { classifyStatus } from "../connection-alerts/status.ts";
+
+export const MIN_SPACING_MS = 45_000;
 export const STALE_GAP_MS = 10 * 60_000;
+/** Queda que começa até este tempo depois da última vez conectado é "nova"; fora disso é passivo. */
+export const FRESH_OUTAGE_MS = 60 * 60_000;
 
 export type ObservationKind = "connected" | "disconnected" | "inconclusive";
 
@@ -11,7 +15,7 @@ export interface Observation {
   organization_id: string;
   connection_id: string;
   kind: ObservationKind;
-  /** estado explícito ou motivo da inconclusão */
+  /** estado explícito, instance.status bruto e motivo informado (para auditoria) */
   detail: string;
   at: Date;
 }
@@ -19,62 +23,99 @@ export interface Observation {
 export interface Streak {
   connection_id: string;
   organization_id: string;
-  episode_id: string | null;
+  /** identificador desta queda (nasce na 1ª desconexão, morre na reconexão) */
+  down_id: string | null;
   streak: number;
-  generation: number;
-  first_disconnect_at: string | null;
+  confirmed_at: string | null;
+  /** houve lacuna sem observação: exige reconfirmar antes de agir */
+  stale: boolean;
+  /** última vez que o guard viu CONNECTED */
+  armed_at: string | null;
+  outage_started_at: string | null;
   last_disconnect_at: string | null;
   last_result: string;
   updated_at: string;
 }
 
-/** `instance.status` compatível com queda. Vazio = a resposta só trouxe o estado explícito. */
-const DOWN_STATES = new Set(["", "DISCONNECTED", "CLOSE", "CLOSED", "LOGGED_OUT", "LOGGEDOUT", "OFFLINE", "WAITING_QR"]);
+const DOWN_INSTANCE_STATES = new Set(["DISCONNECTED", "CLOSE", "CLOSED", "LOGGED_OUT", "LOGGEDOUT", "OFFLINE"]);
 
-export function observationFromProbe(
+const safeText = (v: unknown) => (typeof v === "string" ? v.replace(/\d{6,}/g, "<num>").slice(0, 60) : "");
+
+/**
+ * A partir da MESMA resposta de /instance/status que o heartbeat já obteve. Queda só vale com a resposta completa e
+ * coerente (o formato observado em chips realmente caídos): connected=false, loggedIn=false, sem reset em curso e
+ * instance.status de queda. O resto é inconclusivo.
+ */
+export function observationFromStatus(
   conn: { id: string; organization_id: string },
-  probe: { kind: ObservationKind; state?: string; reason?: string },
+  httpOk: boolean,
+  httpStatus: number,
+  body: any,
   at: Date,
-  instanceState = "",
 ): Observation {
-  const raw = instanceState.trim().toUpperCase();
-  let detail = String(probe.state ?? probe.reason ?? "");
-  // Para pausar anúncios, estado transitório, contraditório ou desconhecido nunca é evidência.
-  let kind = /HIBERNAT|CONNECTING/i.test(detail) ? "inconclusive" : probe.kind;
-  if (kind === "disconnected" && !DOWN_STATES.has(raw)) kind = "inconclusive";
-  if (raw) detail = `${detail}/instance=${raw}`; // gravado para conferir na simulação o que a UazAPI devolve
+  const base = classifyStatus(httpOk, httpStatus, body);
+  let kind: ObservationKind = base.kind;
+  let detail = base.kind === "inconclusive" ? base.reason : base.state;
+  const raw = safeText(body?.instance?.status).toUpperCase();
+  if (kind === "disconnected") {
+    const s = body?.status;
+    const coherent = !!s && typeof s === "object" && s.connected === false && s.loggedIn === false && s.resetting !== true &&
+      DOWN_INSTANCE_STATES.has(raw);
+    if (!coherent) kind = "inconclusive";
+  }
+  if (raw) detail = `${detail}/instance=${raw}`;
+  const reason = safeText(body?.instance?.lastDisconnectReason);
+  if (kind === "disconnected" && reason) detail = `${detail}/motivo=${reason}`;
   return { organization_id: conn.organization_id, connection_id: conn.id, kind, detail, at };
 }
 
-export function nextStreak(prev: Streak | null, obs: Observation, episodeId: string | null): Streak {
-  // gravação atrasada de um tick anterior nunca sobrescreve observação mais nova
+/** Comunicação falhou: nunca é evidência de queda. */
+export function inconclusiveObservation(conn: { id: string; organization_id: string }, reason: string, at: Date): Observation {
+  return { organization_id: conn.organization_id, connection_id: conn.id, kind: "inconclusive", detail: reason, at };
+}
+
+export function nextStreak(prev: Streak | null, obs: Observation, confirmations: number, newId: () => string): Streak {
+  // gravação atrasada nunca sobrescreve observação mais nova
   if (prev && obs.at.getTime() < Date.parse(prev.updated_at)) return prev;
   const at = obs.at.toISOString();
-  const base: Streak = {
-    connection_id: obs.connection_id,
-    organization_id: obs.organization_id,
-    episode_id: episodeId ?? prev?.episode_id ?? null,
-    streak: prev?.streak ?? 0,
-    generation: prev?.generation ?? 0,
-    first_disconnect_at: prev?.first_disconnect_at ?? null,
-    last_disconnect_at: prev?.last_disconnect_at ?? null,
-    last_result: `${obs.kind}:${obs.detail}`, // inclui o instance.status bruto, para conferir na simulação
-    updated_at: at,
+  const s: Streak = prev ? { ...prev } : {
+    connection_id: obs.connection_id, organization_id: obs.organization_id, down_id: null, streak: 0, confirmed_at: null,
+    stale: false, armed_at: null, outage_started_at: null, last_disconnect_at: null, last_result: "", updated_at: at,
   };
-  if (obs.kind === "connected") {
-    const wasDown = (prev?.streak ?? 0) > 0 || prev?.last_disconnect_at != null;
-    return { ...base, streak: 0, generation: base.generation + (wasDown ? 1 : 0), first_disconnect_at: null, last_disconnect_at: null };
+  const gap = !!prev && obs.at.getTime() - Date.parse(prev.updated_at) > STALE_GAP_MS;
+  if (gap) {
+    s.streak = 0;
+    if (s.confirmed_at) s.stale = true;
+    else s.down_id = null;
   }
-  if (obs.kind === "inconclusive") return { ...base, streak: 0, first_disconnect_at: null };
+  s.updated_at = at;
+  s.last_result = `${obs.kind}:${obs.detail}`;
 
-  const last = prev?.last_disconnect_at ? Date.parse(prev.last_disconnect_at) : NaN;
-  const sameEpisode = !prev?.episode_id || !episodeId || prev.episode_id === episodeId;
-  const continuing = (prev?.streak ?? 0) > 0 && sameEpisode && obs.at.getTime() - last <= STALE_GAP_MS;
-  if (continuing && obs.at.getTime() - last < MIN_SPACING_MS) return prev!; // consulta duplicada não conta
-  return {
-    ...base,
-    streak: continuing ? base.streak + 1 : 1,
-    first_disconnect_at: continuing ? base.first_disconnect_at : at,
-    last_disconnect_at: at,
-  };
+  if (obs.kind === "connected") {
+    return { ...s, down_id: null, streak: 0, confirmed_at: null, stale: false, armed_at: at, outage_started_at: null, last_disconnect_at: null };
+  }
+  if (obs.kind === "inconclusive") {
+    s.streak = 0; // interrompe a sequência, mas não é reconexão: uma queda já confirmada continua confirmada
+    if (!s.confirmed_at) s.down_id = null;
+    return s;
+  }
+  if (!gap && s.streak > 0 && s.last_disconnect_at && obs.at.getTime() - Date.parse(s.last_disconnect_at) < MIN_SPACING_MS) {
+    return prev!; // consulta repetida não conta
+  }
+  s.streak += 1;
+  s.down_id ??= newId();
+  s.outage_started_at ??= at;
+  s.last_disconnect_at = at;
+  if (s.streak >= confirmations) {
+    s.confirmed_at ??= at;
+    s.stale = false;
+  }
+  return s;
+}
+
+/** Pausa automática só para queda que o guard viu acontecer depois da ativação. O resto é passivo (revisão humana). */
+export function isFreshOutage(s: Streak, activatedAt: string | null): boolean {
+  if (!activatedAt || !s.armed_at || !s.outage_started_at) return false;
+  const armed = Date.parse(s.armed_at);
+  return armed >= Date.parse(activatedAt) && Date.parse(s.outage_started_at) - armed <= FRESH_OUTAGE_MS;
 }

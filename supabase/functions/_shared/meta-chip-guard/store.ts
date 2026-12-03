@@ -8,7 +8,7 @@ export class GuardStoreError extends Error {
   }
 }
 
-const OPEN_STATUSES = ["pending", "enforcing", "held", "blocked", "failed"];
+const OPEN_STATUSES = ["pending", "enforcing", "held", "blocked"];
 
 function check<T>(op: string, r: { data: T; error: { code?: string } | null }): T {
   if (r.error) throw new GuardStoreError(op, String(r.error.code ?? "unknown"));
@@ -29,9 +29,6 @@ async function all(op: string, query: () => any, order: string): Promise<any[]> 
 
 export function createSupabaseGuardStore(db: any): GuardStore {
   const table = (name: string) => db.from(`meta_guard_${name}`);
-  const episodes = () => db.from("connection_disconnect_episodes");
-  const EPISODE = "id,connection_id,state,suspected_at,recovered_since,close_reason";
-
   return {
     async getSettings(orgId) {
       return check("get_settings", await table("settings").select("*").eq("organization_id", orgId).maybeSingle()) ?? null;
@@ -45,20 +42,11 @@ export function createSupabaseGuardStore(db: any): GuardStore {
     async getStreak(id) {
       return check("get_streak", await table("streaks").select("*").eq("connection_id", id).maybeSingle()) ?? null;
     },
-    async saveStreak(s) {
-      check("save_streak", await table("streaks").upsert(s, { onConflict: "connection_id" }));
+    async listStreaks(orgId) {
+      return await all("list_streaks", () => table("streaks").select("*").eq("organization_id", orgId), "connection_id");
     },
-    async latestEpisode(id) {
-      return check("latest_episode", await episodes().select(EPISODE).eq("connection_id", id)
-        .order("created_at", { ascending: false }).limit(1).maybeSingle()) ?? null;
-    },
-    async getEpisode(id) {
-      return check("get_episode", await episodes().select(EPISODE).eq("id", id).maybeSingle()) ?? null;
-    },
-    async recentDisconnects(orgId, since) {
-      const rows = await all("recent_disconnects", () => episodes().select("connection_id,close_reason")
-        .eq("organization_id", orgId).gte("suspected_at", since.toISOString()), "id");
-      return [...new Set(rows.filter((r) => r.close_reason !== "cancelled_recovered").map((r) => r.connection_id as string))];
+    async saveStreaks(rows) {
+      if (rows.length) check("save_streaks", await db.rpc("save_meta_guard_streaks", { p_rows: rows }));
     },
     async listInstances(orgId) {
       // nunca seleciona instance_token: credencial não é identificador
@@ -69,7 +57,12 @@ export function createSupabaseGuardStore(db: any): GuardStore {
       return await all("list_codes", () => table("chip_codes").select("connection_id,ad_code,status").eq("organization_id", orgId), "connection_id");
     },
     async listAccounts(orgId) {
-      return await all("list_accounts", () => table("ad_accounts").select("ad_account_id,name").eq("organization_id", orgId).eq("enabled", true), "ad_account_id");
+      return await all("list_accounts", () => table("ad_accounts").select("ad_account_id,name,blocked_until")
+        .eq("organization_id", orgId).eq("enabled", true), "ad_account_id");
+    },
+    async blockAccount(orgId, accountId, until) {
+      check("block_account", await table("ad_accounts").update({ blocked_until: until })
+        .eq("organization_id", orgId).eq("ad_account_id", accountId));
     },
     async getAccountToken(orgId, accountId) {
       const data = check("get_token", await db.rpc("get_meta_guard_token", { p_organization_id: orgId, p_ad_account_id: accountId }));
@@ -88,12 +81,12 @@ export function createSupabaseGuardStore(db: any): GuardStore {
       const r = await table("intents").insert(i).select("*").single();
       if (!r.error) return { created: true, intent: r.data as Intent };
       if (r.error.code !== "23505") throw new GuardStoreError("create_intent", r.error.code ?? "unknown");
-      const cur = check("create_intent_lookup", await table("intents").select("*").eq("episode_id", i.episode_id)
-        .eq("generation", i.generation).eq("dry_run", i.dry_run).single());
+      const cur = check("create_intent_lookup", await table("intents").select("*")
+        .eq("episode_id", i.episode_id).eq("dry_run", i.dry_run).single());
       return { created: false, intent: cur as Intent };
     },
-    async openIntents(connectionId) {
-      return check("open_intents", await table("intents").select("*").eq("connection_id", connectionId).in("status", OPEN_STATUSES)) ?? [];
+    async listOpenIntents(orgId) {
+      return await all("open_intents", () => table("intents").select("*").eq("organization_id", orgId).in("status", OPEN_STATUSES), "id");
     },
     async listIntentsByStatus(orgId, statuses) {
       return await all("list_intents", () => table("intents").select("*").eq("organization_id", orgId).in("status", statuses), "created_at");
