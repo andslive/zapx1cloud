@@ -13,6 +13,11 @@ import {
   buildSafeStatusSummary,
   buildSafeProfileSyncSummary,
 } from "../_shared/uazapi-safe-log.ts";
+import { loadGuardConfig } from "../_shared/meta-chip-guard/config.ts";
+import { probeWithInstanceState } from "../_shared/meta-chip-guard/probe.ts";
+import { recordGuardObservations, type Sweep } from "../_shared/meta-chip-guard/record.ts";
+import { type Observation, observationFromProbe } from "../_shared/meta-chip-guard/streak.ts";
+import { createSupabaseGuardStore } from "../_shared/meta-chip-guard/store.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -317,7 +322,7 @@ function buildDisconnectMessage(connection: ConnectionInfo, suspectedAt: string)
  * Processa os episódios de desconexão vencidos (agendamento persistente: a fila é a tabela, o gatilho é o tick do
  * heartbeat). Consulta DIRETA à UazAPI com o token real da conexão; sem requisição aberta aguardando.
  */
-async function processDisconnectEpisodes(supabase: any, platformSettings: any) {
+async function processDisconnectEpisodes(supabase: any, platformSettings: any, observations: Observation[] | null = null) {
   const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
   const tokens = new Map<string, string>();
   const deps: Deps = {
@@ -332,7 +337,14 @@ async function processDisconnectEpisodes(supabase: any, platformSettings: any) {
       tokens.set(id, instance_token || platformSettings?.uazapi_admin_token || "");
       return info as ConnectionInfo;
     },
-    probe: (conn) => probeInstance(uazapiUrl, tokens.get(conn.id) || "", { timeoutMs: 10_000 }),
+    probe: async (conn) => {
+      const token = tokens.get(conn.id) || "";
+      if (!observations) return probeInstance(uazapiUrl, token, { timeoutMs: 10_000 });
+      // reaproveita a MESMA consulta para a pausa de anúncios (nenhuma chamada extra à UazAPI)
+      const { result, instanceState } = await probeWithInstanceState(uazapiUrl, token, { timeoutMs: 10_000 });
+      observations.push(observationFromProbe(conn, result, new Date(), instanceState));
+      return result;
+    },
     getRecipient: async (orgId) => {
       const { data } = await supabase.from("organizations").select("admin_status_notify_phone, admin_status_alerts_enabled").eq("id", orgId).maybeSingle();
       return { phone: data?.admin_status_notify_phone || null, enabled: data?.admin_status_alerts_enabled !== false };
@@ -436,13 +448,14 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     }
 }
 
-async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map()) {
+async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), sweep: Sweep | null = null) {
 
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
     
     if (!token || !uazapiUrl) return;
 
+    let sweepCounted = false; // pausa automática: só conta, não muda o fluxo
     try {
         const res = await fetch(`${uazapiUrl}/instance/status`, {
             method: "GET",
@@ -598,6 +611,15 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
 
         // Classificação estrita: só um estado explícito de desconexão (HTTP ok) comprova queda.
         const probeResult = classifyStatus(res.ok, res.status, data);
+        // amostra de saúde: só quem estava conectado (instâncias mortas há dias não podem suspender tudo)
+        if (sweep && !inst.archived_at && inst.last_real_whatsapp_state === "CONNECTED") {
+            sweepCounted = true;
+            if (!res.ok || (probeResult.kind === "inconclusive" && probeResult.reason === "empty_body")) sweep.failed++;
+            else sweep.ok++;
+            if (probeResult.kind === "disconnected") {
+                sweep.newlyDisconnected.push({ organization_id: inst.organization_id, connection_id: inst.id });
+            }
+        }
 
         if (oldRealState === "CONNECTED" && !isConnected) {
             if (probeResult.kind === "disconnected") {
@@ -666,6 +688,7 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         await processWebhookHealth(supabase, inst, platformSettings);
 
     } catch (err) {
+        if (sweep && !sweepCounted && !inst.archived_at && inst.last_real_whatsapp_state === "CONNECTED") sweep.failed++;
 
         console.error(`[uazapi-heartbeat] health check failed for ${inst.name}:`, err.message);
     }
@@ -789,6 +812,13 @@ Deno.serve(async (req) => {
         }
     }
 
+    // Pausa automática de anúncios (desligada por padrão): o heartbeat só registra o que já observou.
+    const guardConfig = loadGuardConfig((name) => Deno.env.get(name));
+    const observations: Observation[] | null = guardConfig.enabled ? [] : null;
+    const sweep: Sweep | null = guardConfig.enabled && source !== "manual_sync" && !payload.organization_id
+      ? { ok: 0, failed: 0, newlyDisconnected: [] }
+      : null;
+
     // 2. Health Monitoring
     let query = supabase.from("evolution_instances").select("*");
     
@@ -808,11 +838,29 @@ Deno.serve(async (req) => {
         // (duas instanciações distintas resolvidas via esm.sh) — não é
         // mudança de comportamento.
         const presencePolicies = await loadEnabledPresencePolicies(supabase as any);
-        await Promise.all(instances.map(inst => processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies)));
+        await Promise.all(instances.map(inst => processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, sweep)));
     }
 
     // 2b. Episódios de desconexão vencidos (confirmação direta na UazAPI + alerta único). Persistente no banco.
-    const episodesResult = await processDisconnectEpisodes(supabase, platformSettings);
+    const episodesResult = await processDisconnectEpisodes(supabase, platformSettings, observations);
+
+    // 2c. Registro para a pausa de anúncios: com prazo e sem nunca interromper o heartbeat.
+    if (observations) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          recordGuardObservations({
+            store: createSupabaseGuardStore(supabase), config: guardConfig, now: () => new Date(),
+            log: (event, fields) => console.log(`[META_CHIP_GUARD] ${JSON.stringify({ event, ...fields })}`),
+          }, observations, sweep),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("record_timeout")), 8_000); }),
+        ]);
+      } catch (e) {
+        console.error("[META_CHIP_GUARD] record failed:", (e as Error)?.message);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     // 3. ACK Verification
     await processAckRetries(supabase, platformSettings);

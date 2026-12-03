@@ -27,3 +27,7 @@ verify_jwt = false
 # Reconciliação por consulta autenticada: só service_role.
 [functions.payments-reconcile]
 verify_jwt = true
+
+# Executor da pausa automática Meta: exige JWT e, dentro da função, o service_role.
+[functions.meta-chip-guard]
+verify_jwt = true
