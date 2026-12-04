@@ -5,7 +5,7 @@
  */
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { reportSuspectedDisconnect } from "../_shared/connection-alerts/store.ts";
-import { probeInstance, type StatusProbe } from "../_shared/connection-alerts/status.ts";
+import { observationFromStatus, type ObservationKind } from "../_shared/meta-chip-guard/streak.ts";
 import { loadStateOrder, observedNow, type StateWrite, writeInstanceState } from "../_shared/instance-state-order.ts";
 import { encodeBase64 } from "https://deno.land/std@0.207.0/encoding/base64.ts";
 import { normalizePhoneBR, phoneVariantsBR } from "../_shared/phone.ts";
@@ -746,18 +746,33 @@ async function reconcileInstanceState(
   supabase: any,
   instance: Record<string, any>,
   timeoutMs: number,
-): Promise<{ probe: StatusProbe; write: StateWrite["result"] | null }> {
+): Promise<{ kind: ObservationKind; write: StateWrite["result"] | null }> {
   const { data: settings } = await supabase.from("platform_settings").select("uazapi_url").maybeSingle();
   const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[uazapi-webhook] ${event}`, fields));
   const askedAt = observedNow(order);
-  const probe = await probeInstance(settings?.uazapi_url || "https://crmx1.uazapi.com", instance.instance_token, { timeoutMs });
-  if (probe.kind === "inconclusive") return { probe, write: null };
+  // mesma regra de coerência do heartbeat: resposta contraditória ou incompleta é inconclusiva
+  let kind: ObservationKind = "inconclusive";
+  try {
+    const base = String(settings?.uazapi_url || "https://crmx1.uazapi.com").replace(/\/$/, "");
+    const res = await fetch(`${base}/instance/status`, {
+      headers: { token: instance.instance_token },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body = await res.json().catch(() => null);
+    kind = observationFromStatus(
+      { id: instance.id, organization_id: instance.organization_id },
+      res.ok, res.status, body, askedAt,
+    ).kind;
+  } catch {
+    // timeout ou rede: inconclusivo
+  }
+  if (kind === "inconclusive") return { kind, write: null };
   const at = askedAt.toISOString();
-  const patch = probe.kind === "connected"
+  const patch = kind === "connected"
     ? { status: "connected", last_real_whatsapp_state: "CONNECTED", last_real_whatsapp_ping: at, last_connected_at: at, qr_code: null }
-    : { status: "disconnected", last_real_whatsapp_state: probe.state, last_real_whatsapp_ping: at };
+    : { status: "disconnected", last_real_whatsapp_state: "DISCONNECTED", last_real_whatsapp_ping: at };
   const written = await writeInstanceState(supabase, order, instance.id, askedAt, patch);
-  return { probe, write: written.result };
+  return { kind, write: written.result };
 }
 
 /**
@@ -819,7 +834,7 @@ export async function handleAdminStatusAlert(
     const orgId = instance.organization_id;
 
     // O estado gravado vem da consulta, nunca do texto do evento
-    const { probe, write } = await reconcileInstanceState(supabase, instance, 8_000);
+    const { kind, write } = await reconcileInstanceState(supabase, instance, 8_000);
 
     // Mudança de status NÃO envia mais WhatsApp nem grava alerta pendente (isso gerava ruído a cada oscilação da
     // UazAPI). Uma queda explícita apenas REGISTRA a suspeita (idempotente, uma por conexão); o aviso só sai se o
@@ -827,9 +842,9 @@ export async function handleAdminStatusAlert(
     const suspectStates = ["close", "disconnected", "logged_out", "offline"];
     const wasConnected = oldStatus === "connected" || oldStatus === "open";
     // sem resposta da consulta, o evento de queda ainda levanta a suspeita (o episódio confirma por consultas próprias)
-    const dropped = probe.kind === "inconclusive"
+    const dropped = kind === "inconclusive"
       ? suspectStates.includes(newState.toLowerCase())
-      : probe.kind === "disconnected" && write === "applied";
+      : kind === "disconnected" && write === "applied";
     if (wasConnected && dropped) {
       await reportSuspectedDisconnect(supabase, {
         organization_id: orgId, connection_id: instance.id, connection_name: instance.name, source: "webhook",

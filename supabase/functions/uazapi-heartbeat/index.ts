@@ -914,7 +914,9 @@ Deno.serve(async (req) => {
             answered.push(new Promise<void>((resolve) => { done = resolve; }));
             return processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations, done, order).finally(done);
         });
-        if (observations) guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
+        // sem a migration de ordenação uma resposta velha poderia valer como nova: o guard fica parado
+        if (observations && !order.enabled) alertLog("meta_guard_requires_state_ordering", {});
+        if (observations && order.enabled) guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
         await Promise.all(sweep);
     }
     await guardRecorded;
