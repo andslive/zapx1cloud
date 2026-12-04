@@ -688,7 +688,7 @@ const suspicions = () => count("select count(*) from public.connection_disconnec
 /** duas varreduras sobrepostas do chip: a que começa primeiro demora a responder */
 async function overlap(n: number, slow: Mode, fast: Mode, between: () => Promise<unknown> = async () => {}) {
   advance(61_000);
-  script.set(`tok${n}`, [{ mode: slow, delay: 900 }, { mode: fast, delay: 0 }]);
+  script.set(`tok${n}`, [{ mode: slow, delay: 2500 }, { mode: fast, delay: 0 }]); // folga: a nova precisa gravar antes
   const older = post();
   await pause(300);
   advance(2_000);
@@ -1136,6 +1136,24 @@ it("sem a migration de ordenação o guard não conta queda nem pausa", async ()
   broken.noClock = true;
   await beats({ 81: "down" }, 6);
   assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
+});
+
+it("C: resposta antiga do heartbeat não sobrescreve a sincronização mais nova", async () => {
+  await setup([81]);
+  await heartbeat();
+  advance(61_000);
+  script.set("tok81", [{ mode: "down", delay: 900 }]);
+  const older = post();
+  await pause(300);
+  advance(2_000);
+  list.items = [listItem(81, "connected")];
+  await handlers[2](new Request("http://sb.local/functions/v1/whatsapp-proxy", {
+    method: "POST", headers: { Authorization: `Bearer ${SERVICE}`, "x-internal-key": SERVICE, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "sync_instances", organization_id: ORG }),
+  }));
+  await older;
+  await Promise.all(background.splice(0));
+  assertEquals((await instanceRow(81)).status, "connected");
 });
 
 it("nenhum POST de toda a suíte pediu outra coisa que não PAUSED", async () => {
