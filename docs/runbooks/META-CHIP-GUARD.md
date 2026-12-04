@@ -92,7 +92,7 @@ UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum
 1. Business Manager → Configurações do negócio → Usuários do sistema: criar um **só para isto** (no acesso limitado há
    1 usuário do sistema + 1 admin).
 2. App do mesmo Business, com acesso à Marketing API, instalado nesse usuário.
-3. Atribuir **apenas** as contas 1486618722098425, 1021757793955471 e 27923170223983356, com gerenciamento de campanhas.
+3. Atribuir **apenas** as contas 1486618722098425, 1021757793955471 e 27923170223983356 (visualização na simulação; gerenciamento só no modo real).
 4. **Na simulação, gerar token só com `ads_read`** e atribuir as contas apenas com permissão de visualização: a
    simulação só lê (campanhas, conjuntos, status). Confira no cadastro que o token realmente não consegue editar. Para o
    modo real, gerar outro token com `ads_management` (a documentação diz que, para contas próprias, o acesso padrão a `ads_read` e
