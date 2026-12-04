@@ -70,6 +70,7 @@ export class MemStore implements GuardStore {
     return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && ["pending", "enforcing", "held", "blocked"].includes(i.status))));
   }
   listIntentsByStatus(o: string, s: Intent["status"][]) { return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && s.includes(i.status)))); }
+  private alive(i: { lease_until: string | null }) { return !!i.lease_until && Date.parse(i.lease_until) > this.clock(); }
   private owned(i: Intent) {
     return this.intents.find((x) => x.id === i.id && x.lease_owner === i.lease_owner && x.fence === i.fence);
   }
@@ -83,8 +84,9 @@ export class MemStore implements GuardStore {
   }
   renewLease(i: Intent, ttl: number) {
     const cur = this.owned(i);
-    if (cur) cur.lease_until = new Date(this.clock() + ttl).toISOString();
-    return Promise.resolve(!!cur);
+    if (!cur || !this.alive(cur)) return Promise.resolve(false);
+    cur.lease_until = new Date(this.clock() + ttl).toISOString();
+    return Promise.resolve(true);
   }
   releaseLease(i: Intent) {
     const cur = this.owned(i);
@@ -93,7 +95,7 @@ export class MemStore implements GuardStore {
   }
   authorizeWrite(i: Intent, ttl: number, minEvidence: Date) {
     const cur = this.owned(i);
-    if (!cur) return Promise.resolve("lease_lost");
+    if (!cur || !this.alive(cur)) return Promise.resolve("lease_lost");
     if (cur.dry_run) return Promise.resolve("dry_run");
     if (!["pending", "enforcing"].includes(cur.status)) return Promise.resolve("intent_closed");
     if (!this.settings.get(cur.organization_id)?.writes_enabled) return Promise.resolve("kill_switch");
@@ -104,15 +106,28 @@ export class MemStore implements GuardStore {
     cur.lease_until = new Date(this.clock() + ttl).toISOString();
     return Promise.resolve("ok");
   }
-  updateIntent(i: Intent, p: Partial<Intent>) {
-    const cur = this.intents.find((x) => x.id === i.id);
-    if (!cur || cur.version !== i.version) return Promise.resolve(null);
+  updateIntent(i: Intent, p: Partial<Intent>, n?: Notification | null) {
+    const cur = this.owned(i);
+    const to = p.status ?? cur?.status;
+    const allowed = to === cur?.status ||
+      (["pending", "enforcing"].includes(cur?.status ?? "") && ["pending", "enforcing", "blocked", "cancelled", "recovered"].includes(to!));
+    if (!cur || !this.alive(cur) || cur.version !== i.version || !allowed) return Promise.resolve(null);
     Object.assign(cur, p, { version: cur.version + 1 });
+    if (n) this.enqueueNotification(n);
     return Promise.resolve(this.copy(cur));
+  }
+  closeOnReconnect(id: string, now: Date) {
+    const cur = this.intents.find((x) => x.id === id);
+    if (!cur || !["pending", "enforcing", "held", "blocked"].includes(cur.status)) return Promise.resolve(null);
+    if (this.streaks.get(cur.connection_id)?.down_id === cur.episode_id) return Promise.resolve(null);
+    const status = !cur.dry_run || this.actions.some((a) => a.intent_id === id) ? "recovered" as const : "cancelled" as const;
+    Object.assign(cur, { status, status_reason: "reconnected", next_attempt_at: status === "recovered" ? now.toISOString() : null, version: cur.version + 1 });
+    return Promise.resolve(status);
   }
   listActions(id: string) { return Promise.resolve(this.copy(this.actions.filter((a) => a.intent_id === id))); }
   private fenced(intentId: string, fence: number) {
-    if (this.intents.find((x) => x.id === intentId)?.fence !== fence) throw new LeaseLostError();
+    const i = this.intents.find((x) => x.id === intentId);
+    if (!i || i.fence !== fence || !this.alive(i)) throw new LeaseLostError();
   }
   async createAction(a: Parameters<GuardStore["createAction"]>[0]) {
     this.fenced(a.intent_id, a.fence);

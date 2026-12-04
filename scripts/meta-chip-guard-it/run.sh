@@ -12,6 +12,9 @@ for _ in $(seq 60); do "${PSQL[@]}" -c "select 1 from vault.secrets limit 1" >/d
 docker exec "$DB" mkdir -p /it
 docker cp "$HERE/columns.sql" "$DB:/it/columns.sql"
 docker cp "$ROOT/supabase/migrations/20261204000000_meta_chip_guard.sql" "$DB:/it/migration.sql"
+ORDERING="$ROOT/supabase/migrations/20261204100000_instance_state_ordering.sql"
+[ -f "$ORDERING" ] || ORDERING=/dev/null   # ausente: reproduz o comportamento anterior
+docker exec -i "$DB" sh -c 'cat > /it/ordering.sql' < <(cat "$ORDERING")
 "${PSQL[@]}" < "$HERE/stubs.sql" >/dev/null
 docker run -d --rm --name "$REST" --network "$NET" -p 127.0.0.1:54399:3000 \
   -e PGRST_DB_URI="postgres://authenticator:x@$DB:5432/postgres" -e PGRST_DB_SCHEMAS=public -e PGRST_DB_ANON_ROLE=anon \

@@ -17,6 +17,7 @@ import { loadGuardConfig } from "../_shared/meta-chip-guard/config.ts";
 import { recordGuardObservations } from "../_shared/meta-chip-guard/record.ts";
 import { inconclusiveObservation, type Observation, observationFromStatus } from "../_shared/meta-chip-guard/streak.ts";
 import { createSupabaseGuardStore } from "../_shared/meta-chip-guard/store.ts";
+import { loadStateOrder, observedNow, type StateOrder, type StateWrite, writeInstanceState } from "../_shared/instance-state-order.ts";
 
 /** Nenhuma chamada por instância à UazAPI fica pendurada: sem isto uma instância travada segura a varredura inteira. */
 const UAZAPI_TIMEOUT_MS = 10_000;
@@ -46,7 +47,7 @@ function normalizePureMessageId(raw: unknown): string {
 /**
  * Requirement #12 & #3: DETECÇÃO DE GHOST CONNECTION
  */
-async function checkGhostConnection(supabase: any, inst: any, statusData: any, platformSettings: any) {
+async function checkGhostConnection(supabase: any, inst: any, statusData: any, platformSettings: any, order: StateOrder, observedAt: Date) {
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
     
@@ -106,7 +107,7 @@ async function checkGhostConnection(supabase: any, inst: any, statusData: any, p
         // Atualiza o status do painel como antes, mas NÃO notifica: a queda só gera alerta depois de confirmada
         // (episódio de desconexão: 5 min + 2 consultas válidas). Ver _shared/connection-alerts/episode.ts.
         if (inst.status !== "logged_out") {
-            await applyInstanceStatus(supabase, inst, "logged_out");
+            await applyInstanceStatus(supabase, inst, "logged_out", order, observedAt);
         }
         return false;
     }
@@ -183,17 +184,17 @@ async function checkGhostConnection(supabase: any, inst: any, statusData: any, p
         }).catch(() => {});
 
         // Update instance metadata
-        await supabase.from("evolution_instances").update({
+        await writeInstanceState(supabase, order, inst.id, observedAt, {
             is_ghost: true,
             last_recovery_at: new Date().toISOString(),
             recovery_count: (inst.recovery_count || 0) + 1,
             one_tick_count: oneTickCount
-        }).eq("id", inst.id);
+        });
         
         // Ghost mantém a recuperação e o status do painel como antes, mas deixa de enviar WhatsApp: socket
         // instável não é desconexão confirmada.
         if (inst.last_real_whatsapp_state === "CONNECTED" || inst.status === "connected") {
-             await applyInstanceStatus(supabase, inst, "ghost");
+             await applyInstanceStatus(supabase, inst, "ghost", order, observedAt);
         }
 
         return false; 
@@ -201,7 +202,7 @@ async function checkGhostConnection(supabase: any, inst: any, statusData: any, p
 
     // Se estava como ghost e agora está saudável, limpa flag
     if (inst.is_ghost) {
-        await supabase.from("evolution_instances").update({ is_ghost: false }).eq("id", inst.id);
+        await writeInstanceState(supabase, order, inst.id, observedAt, { is_ghost: false });
         await supabase.from("ghost_recovery_logs").insert({
             connection_id: inst.id,
             event_type: "reconnect_success",
@@ -217,23 +218,24 @@ async function checkGhostConnection(supabase: any, inst: any, statusData: any, p
  * É a parte de BANCO do antigo `handleAdminStatusAlert`, mantida igual: crítico → "disconnected"; conectado → "connected".
  * NÃO notifica ninguém. A notificação agora é só o alerta de desconexão confirmada (ver mais abaixo).
  */
-async function applyInstanceStatus(supabase: any, instance: any, newState: string) {
+async function applyInstanceStatus(supabase: any, instance: any, newState: string, order: StateOrder, observedAt: Date): Promise<StateWrite> {
   try {
     const normalizedNew = newState.toLowerCase();
     const criticalStatuses = ["offline", "disconnected", "error", "waiting_qr", "logged_out", "close", "restricted", "ghost"];
     const isCritical = criticalStatuses.includes(normalizedNew);
-    const now = new Date().toISOString();
+    const observed = observedAt.toISOString();
     const updates: any = {
-      last_health_at: now,
-      last_real_whatsapp_ping: now,
+      last_health_at: observed,
+      last_real_whatsapp_ping: observed,
       last_real_whatsapp_state: newState.toUpperCase(),
-      updated_at: now,
+      updated_at: new Date().toISOString(),
     };
     if (isCritical) updates.status = "disconnected";
     else if (normalizedNew === "connected" || normalizedNew === "open") updates.status = "connected";
-    await supabase.from("evolution_instances").update(updates).eq("id", instance.id);
+    return await writeInstanceState(supabase, order, instance.id, observedAt, updates);
   } catch (err) {
     console.error("[uazapi-heartbeat] applyInstanceStatus failed:", (err as Error)?.message);
+    return { result: "error" };
   }
 }
 
@@ -453,7 +455,7 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     }
 }
 
-async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null, statusAnswered: () => void = () => {}) {
+async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null, statusAnswered: () => void = () => {}, order: StateOrder = { enabled: false, offsetMs: 0 }) {
 
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
@@ -468,8 +470,8 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         return;
     }
 
-    // a observação é datada pelo INÍCIO da consulta
-    const askedAt = new Date();
+    // a observação é datada pelo INÍCIO da consulta, no relógio do banco
+    const askedAt = observedNow(order);
     try {
         const signal = uazapiSignal();
         const res = await fetch(`${uazapiUrl}/instance/status`, {
@@ -483,11 +485,14 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
             if (signal.aborted) throw e;
             return {};
         });
-        if (watch) {
-            watch.push(observationFromStatus(inst, res.ok, res.status, data, askedAt));
+        const observation = watch ? observationFromStatus(inst, res.ok, res.status, data, askedAt) : null;
+        // o guard só recebe o que o cadastro aceitou: velha não conta; falha de gravação vira inconclusiva
+        const report = (write: StateWrite["result"]) => {
+            if (!observed && write === "applied" && observation) watch!.push(observation);
+            if (!observed && write === "error") watch?.push(inconclusiveObservation(inst, "state_write_failed", askedAt));
             observed = true;
-        }
-        statusAnswered();
+            statusAnswered();
+        };
         
         // [UAZAPI_RAW_STATUS] — achado de segurança corrigido: o corpo
         // bruto de GET /instance/status inclui o token em texto puro;
@@ -529,6 +534,21 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         console.log(`[UAZAPI_PARSED_STATUS] instance=${inst.name} final_status=${stateStr}`);
 
         const isConnected = res.ok && (stateStr === "CONNECTED" || stateStr === "OPEN" || stateStr === "ONLINE");
+
+        // Reserva a ordem desta observação ANTES de qualquer efeito. Se já há estado mais novo, ela não grava, não
+        // suspeita, não reconcilia presença e não entra no guard. Daqui em diante vale o estado atual do banco, não o
+        // lido no começo da varredura.
+        if (order.enabled) {
+            const reserved = await writeInstanceState(supabase, order, inst.id, askedAt, {});
+            if (reserved.result !== "applied") {
+                alertLog("observation_not_applied", { connection_id: inst.id, connection: inst.name, result: reserved.result });
+                report(reserved.result);
+                await processWebhookHealth(supabase, inst, platformSettings);
+                return;
+            }
+            inst = reserved.row;
+        }
+        if (isConnected) report("applied"); // não espera a verificação de ghost
 
         // Reconciliação de presence (available/unavailable) por organização
         // — usa exclusivamente o GET /instance/status já feito acima, sem
@@ -574,6 +594,7 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         // Logic for alerting and status sync
         const oldRealState = inst.last_real_whatsapp_state;
         const healthNow = new Date().toISOString();
+        const observedIso = askedAt.toISOString();
         
         // [PROFILE_SYNC_START]
         let metadataUpdates: any = {};
@@ -641,8 +662,9 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
             if (probeResult.kind === "disconnected") {
                 // Possível queda: atualiza o status do painel (como antes) e REGISTRA a suspeita. Não alerta agora:
                 // o alerta só sai após 5 min + 2 consultas diretas válidas (episódio de desconexão).
-                await applyInstanceStatus(supabase, inst, stateStr);
-                if (source !== 'manual_sync') {
+                const write = await applyInstanceStatus(supabase, inst, stateStr, order, askedAt);
+                report(write.result);
+                if (write.result === "applied" && source !== 'manual_sync') {
                     await reportSuspectedDisconnect(supabase, {
                         organization_id: inst.organization_id, connection_id: inst.id, connection_name: inst.name, source: "heartbeat",
                     });
@@ -651,30 +673,31 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
                 // Erro HTTP/timeout/resposta vazia/estado transitório NÃO comprovam queda: não grava o estado, não abre
                 // suspeita; a próxima consulta reavalia.
                 alertLog("probe_inconclusive_no_state_change", { connection_id: inst.id, connection: inst.name, state: stateStr, http: res.status });
+                report("applied");
             }
         } else if (oldRealState !== "CONNECTED" && isConnected) {
             // Recuperação detectada: só sincroniza o estado (sem mensagem de reconexão). O episódio, se houver,
             // acompanha a recuperação estável por conta própria.
-            await supabase.from("evolution_instances").update({ 
+            await writeInstanceState(supabase, order, inst.id, askedAt, {
                 status: "connected",
-                last_health_at: healthNow,
-                last_real_whatsapp_ping: healthNow,
+                last_health_at: observedIso,
+                last_real_whatsapp_ping: observedIso,
                 last_real_whatsapp_state: stateStr,
                 updated_at: healthNow,
                 ...metadataUpdates
-            }).eq("id", inst.id);
+            });
             console.log(`[PROFILE_SYNC_DB_UPDATE] instance=${inst.name} recovery`);
         } else if (isConnected) {
-            await checkGhostConnection(supabase, inst, data, platformSettings);
+            await checkGhostConnection(supabase, inst, data, platformSettings, order, askedAt);
             
-            await supabase.from("evolution_instances").update({ 
+            await writeInstanceState(supabase, order, inst.id, askedAt, {
                 status: "connected",
-                last_health_at: healthNow,
-                last_real_whatsapp_ping: healthNow,
+                last_health_at: observedIso,
+                last_real_whatsapp_ping: observedIso,
                 last_real_whatsapp_state: stateStr,
                 updated_at: healthNow,
                 ...metadataUpdates
-            }).eq("id", inst.id);
+            });
             console.log(`[PROFILE_SYNC_DB_UPDATE] instance=${inst.name} sync`);
         } else {
             // Inconsistência ou Offline
@@ -691,13 +714,14 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
                 });
             }
 
-            await supabase.from("evolution_instances").update({ 
+            const write = await writeInstanceState(supabase, order, inst.id, askedAt, {
                 status: "disconnected",
-                last_health_at: healthNow,
-                last_real_whatsapp_ping: healthNow,
+                last_health_at: observedIso,
+                last_real_whatsapp_ping: observedIso,
                 last_real_whatsapp_state: stateStr,
                 updated_at: healthNow
-            }).eq("id", inst.id);
+            });
+            report(write.result);
         }
 
         // Run webhook health check
@@ -869,6 +893,7 @@ Deno.serve(async (req) => {
 
     const { data: instances } = await query;
     let guardRecorded: Promise<void> | null = null;
+    let order: StateOrder = { enabled: false, offsetMs: 0 };
 
     if (instances && instances.length > 0) {
         console.log(`[uazapi-heartbeat] processing ${instances.length} instances for sync...`);
@@ -880,13 +905,14 @@ Deno.serve(async (req) => {
         // (duas instanciações distintas resolvidas via esm.sh) — não é
         // mudança de comportamento.
         const presencePolicies = await loadEnabledPresencePolicies(supabase as any);
+        order = await loadStateOrder(supabase, alertLog);
         // 2a. A pausa não espera o resto da varredura (webhook, perfil, presença): registro e disparo começam assim que
         // todas as consultas de STATUS terminaram (respondidas ou no prazo). Nunca interrompe o heartbeat.
         const answered: Promise<void>[] = [];
         const sweep = instances.map((inst) => {
             let done!: () => void; // resolver mais de uma vez não tem efeito
             answered.push(new Promise<void>((resolve) => { done = resolve; }));
-            return processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations, done).finally(done);
+            return processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations, done, order).finally(done);
         });
         if (observations) guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
         await Promise.all(sweep);
@@ -900,7 +926,7 @@ Deno.serve(async (req) => {
     await processAckRetries(supabase, platformSettings);
 
     // `disconnect_episodes.ok=false` (+ error_code) expõe, na própria resposta do cron, que o alerta confirmado está inoperante
-    return new Response(JSON.stringify({ ok: true, disconnect_episodes: episodesResult }), {
+    return new Response(JSON.stringify({ ok: true, disconnect_episodes: episodesResult, state_ordering: order.enabled }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {

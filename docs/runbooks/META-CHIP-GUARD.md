@@ -29,6 +29,22 @@ autorização vinculada ao hash do commit; o veredito da última revisão indepe
 - Heartbeat: `/instance/status`, verificação de webhook e reconexão de ghost têm prazo de 10 s. O guard começa assim
   que as respostas de status chegam, sem esperar o resto da varredura.
 
+## Ordem do estado da instância
+
+Migration `20261204100000_instance_state_ordering.sql` (altera `evolution_instances`; vale com o guard desligado).
+
+- O heartbeat declara o início da consulta (relógio do banco). Se já há estado mais novo, a gravação é descartada: sem
+  alerta, presença, recuperação de ghost nem contagem no guard.
+- Webhook e proxy não mudaram: nunca são recusados e a mudança de estado vale pela hora da GRAVAÇÃO. **Evento de conexão
+  entregue com atraso ainda pode sobrescrever o estado até o heartbeat seguinte** (~60 s); o log não guarda horário do evento.
+- Resposta do heartbeat traz `state_ordering`. `false` = migration ausente, gravando sem proteção.
+- Custo: 1 gravação a mais por instância por tick, mais 1 leitura do relógio.
+
+## Posse da intenção
+
+Toda escrita na intenção é por função do banco (o `service_role` não tem UPDATE na tabela). O executor precisa de posse
+vigente (não basta ser o último dono), e o aviso de resultado entra na mesma transação.
+
 ## Timeouts do pg_net
 
 O agendador espera 5 s e desiste; a função continua. O pg_net envia em lotes: um job lento atrasa o lote seguinte em
@@ -83,7 +99,8 @@ usuário e atribuir contas.
 Pré-condição: heartbeat publicado ainda igual à base `2e68d1f`. **`origin/main` não contém o heartbeat publicado: publicar
 sempre do commit aprovado desta branch.**
 
-1. Aplicar **somente** `supabase/migrations/20261204000000_meta_chip_guard.sql` (nunca `db push`).
+1. Aplicar **somente**, cada uma em transação única e **antes das funções** (nunca `db push`):
+   `20261204100000_instance_state_ordering.sql` e `20261204000000_meta_chip_guard.sql`.
 2. Publicar `meta-chip-guard` e `uazapi-heartbeat`, sem variáveis. Conferir heartbeat 200 e alertas normais.
 3. Cadastrar contas, tokens e códigos de chip (conferidos um a um):
 
@@ -112,7 +129,10 @@ Aprovação do passivo (só quedas já existentes): `SELECT meta_guard_approve_i
 
 1. Parar escritas na hora: `UPDATE meta_guard_settings SET writes_enabled = false;` (um POST já em voo não é recolhível).
 2. `META_CHIP_GUARD_ENABLED=false`.
-3. Se necessário, republicar o heartbeat de `2e68d1f`. As tabelas podem ficar.
+3. Se necessário, republicar o heartbeat de `2e68d1f`. As tabelas e colunas podem ficar.
+4. Para desfazer a ordenação (depois do item 3):
+   `DROP TRIGGER aa_evolution_instances_state_order ON public.evolution_instances;`
+   `DROP FUNCTION public.evolution_instance_state_order(); DROP FUNCTION public.evolution_state_clock();`
 
 O que foi pausado não volta sozinho:
 
@@ -121,15 +141,17 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
   FROM meta_guard_actions WHERE NOT dry_run AND (result = 'paused' OR result = 'unconfirmed') ORDER BY confirmed_at DESC;
 ```
 
-## Pendências abertas (revisão independente da Fase 2.2, não corrigidas)
+## Pendências abertas (revisão independente da Fase 2.3, não corrigidas)
 
-**A implementação não está aprovada para publicação, nem em simulação.**
+**Não aprovado para publicação, nem em simulação.**
 
-1. (alta) O heartbeat grava o cadastro (`evolution_instances`) sem conferir a ordem: uma execução antiga que termine
-   depois pode sobrescrever o estado mais novo. Já é assim na versão publicada; o guard passou a começar antes dessas
-   gravações. Proposta: gravação condicionada ao início da consulta e guard liberado depois da gravação de estado.
-2. (alta) `updateIntent` compara só `version`: um executor que perdeu a posse ainda pode alterar status/agendamento da
-   intenção. As ações na Meta estão protegidas. Proposta: o executor exigir também o `fence`.
+1. (crítica, modo real) `keepAlive` roda entre `authorizeWrite` e o POST e pode renovar outras posses; se demorar, a
+   posse desta vence, `lose()` não interrompe a chamada e o POST sai sem posse (e sem reconferir chave/reconexão).
+   Proposta: renovar as demais antes de autorizar; nada entre a autorização e o POST; desistir se a autorização demorar.
+2. (alta) `whatsapp-proxy` `sync_instances` (botão sincronizar) grava `status` sem declarar o horário da consulta: uma
+   lista antiga sobrescreve estado mais novo. Proposta: declarar o início da consulta (muda e republica o proxy).
+3. (alta) Depois da reconexão o executor com posse ainda consegue INSERIR ação no histórico. Proposta: o banco só aceitar
+   ação nova com a intenção em `pending`/`enforcing`.
 
 ## Limitações conhecidas
 
@@ -138,6 +160,10 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
 - Guard desligado por dias e religado sem atualizar `activated_at`: quedas do intervalo contam como novas e pausam.
 - Autorização e POST não são uma operação só: a chave de emergência ou a reconexão logo depois da autorização não
   recolhem aquele POST.
+- Chip que estava CONNECTED e passa a responder 401 continua exibido como conectado, sem alerta e sem pausa (já é assim
+  no heartbeat publicado).
+- Aviso que ficar em `sending` porque a execução morreu não é reenviado (para nunca duplicar) nem sinalizado.
+- `connection_health` e `ghost_recovery_logs` são diagnóstico e não têm ordenação própria.
 - Muitos chips ao mesmo tempo são atendidos em sequência; o que passar de 60 s de execução fica para o próximo minuto.
 - Instância cujo token passe a responder 401 nunca é confirmada como caída (401 é inconclusivo).
 - Chip que oscila (um CONNECTED a cada poucas consultas) não chega a ser confirmado.

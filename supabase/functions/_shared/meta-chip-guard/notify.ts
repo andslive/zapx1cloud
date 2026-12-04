@@ -14,7 +14,8 @@ export async function flushNotifications(
   let sent = 0;
   for (const n of rows ?? []) {
     const { data: claimed } = await db.from("meta_guard_notifications")
-      .update({ status: "sending", attempts: n.attempts + 1 }).eq("id", n.id).eq("status", "pending").select("id");
+      .update({ status: "sending", attempts: n.attempts + 1 }).eq("id", n.id).eq("status", "pending")
+      .eq("attempts", n.attempts).select("id");
     if (!claimed?.length) continue;
     const done = (status: string) => db.from("meta_guard_notifications").update({ status }).eq("id", n.id);
 

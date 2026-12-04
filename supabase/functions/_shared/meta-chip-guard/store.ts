@@ -63,8 +63,10 @@ export function createSupabaseGuardStore(db: any): GuardStore {
         .eq("organization_id", orgId).eq("enabled", true), "ad_account_id");
     },
     async blockAccount(orgId, accountId, until) {
+      // só estende: uma execução antiga não encurta um bloqueio mais novo
       check("block_account", await table("ad_accounts").update({ blocked_until: until })
-        .eq("organization_id", orgId).eq("ad_account_id", accountId));
+        .eq("organization_id", orgId).eq("ad_account_id", accountId)
+        .or(`blocked_until.is.null,blocked_until.lt.${until}`));
     },
     async getAccountToken(orgId, accountId) {
       const data = check("get_token", await db.rpc("get_meta_guard_token", { p_organization_id: orgId, p_ad_account_id: accountId }));
@@ -106,10 +108,17 @@ export function createSupabaseGuardStore(db: any): GuardStore {
         p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence, p_ttl_ms: ttlMs, p_min_evidence: minEvidence.toISOString(),
       })));
     },
-    async updateIntent(i, patch) {
-      const rows = check("update_intent", await table("intents").update({ ...patch, version: i.version + 1, updated_at: new Date().toISOString() })
-        .eq("id", i.id).eq("version", i.version).select("*")) as Intent[] ?? [];
-      return rows.length === 1 ? rows[0] : null; // reconexão gravada pelo heartbeat vence o executor
+    async updateIntent(i, patch, notification) {
+      // null = sem a posse, ou o heartbeat mudou a intenção primeiro (a reconexão vence o executor)
+      return (check("update_intent", await db.rpc("meta_guard_update_intent_leased", {
+        p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence, p_version: i.version, p_patch: patch,
+        p_notification: notification ?? null,
+      })) as Intent | null) ?? null;
+    },
+    async closeOnReconnect(intentId, now) {
+      return (check("close_on_reconnect", await db.rpc("meta_guard_close_on_reconnect", {
+        p_intent_id: intentId, p_now: now.toISOString(),
+      })) as "recovered" | "cancelled" | null) ?? null;
     },
     async listActions(intentId) {
       return await all("list_actions", () => table("actions").select("*").eq("intent_id", intentId), "created_at");

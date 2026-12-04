@@ -7,7 +7,7 @@ import type { GuardConfig } from "./config.ts";
 import { campaignCodes, resolveMapping } from "./match.ts";
 import { MetaError, type MetaClient, type MetaObject } from "./meta-client.ts";
 import { connectedNow } from "./record.ts";
-import { type Action, type AdAccount, type CampaignLink, type GuardStore, type Intent, LeaseLostError, type NewAction } from "./types.ts";
+import { type Action, type AdAccount, type CampaignLink, type GuardStore, type Intent, LeaseLostError, type NewAction, type Notification } from "./types.ts";
 
 /** posse curta, renovada antes de cada chamada externa (cada uma tem timeout de 15 s) */
 export const LEASE_MS = 60_000;
@@ -83,15 +83,24 @@ interface Ctx {
   outOfBudget: boolean;
 }
 
-async function notify(ctx: Ctx, kind: string, key: string, message: string) {
+function notification(ctx: Ctx, kind: string, key: string, message: string): Notification | null {
   const { deps, intent } = ctx;
-  if (intent.dry_run && !deps.config.notifyInDryRun) return;
-  await deps.store.enqueueNotification({
+  if (intent.dry_run && !deps.config.notifyInDryRun) return null;
+  return {
     organization_id: intent.organization_id,
     kind,
     dedupe_key: intent.dry_run ? `dry:${key}` : key,
     message: intent.dry_run ? `🧪 *SIMULAÇÃO* (nada foi alterado)\n${message}` : message,
-  });
+  };
+}
+
+/** Aviso durante a execução: só de quem ainda tem a posse. */
+async function notify(ctx: Ctx, kind: string, key: string, message: string) {
+  const n = notification(ctx, kind, key, message);
+  if (!n || ctx.lost) return;
+  if (!await ctx.deps.store.renewLease(ctx.intent, LEASE_MS)) return lose(ctx);
+  ctx.renewedAt = ctx.deps.now().getTime();
+  await ctx.deps.store.enqueueNotification(n);
 }
 
 const bucket = (ctx: Ctx) => Math.floor(ctx.deps.now().getTime() / BUCKET);
@@ -385,9 +394,10 @@ async function finalize(ctx: Ctx) {
   const open = latest(ctx).some((a) => OPEN_RESULTS.includes(a.result)) || campaignsNeedingAdSets(ctx).length > 0;
   const complete = !open && !ctx.unprotected && !ctx.halted && !ctx.outOfBudget;
   const paused = latest(ctx).filter((a) => a.result === (intent.dry_run ? "dry_run" : "paused"));
+  let done: Notification | null = null;
   if (complete && paused.length) {
     const accounts = [...new Set(paused.map((a) => ctx.accounts.find((x) => x.ad_account_id === a.ad_account_id)?.name ?? a.ad_account_id))];
-    await notify(ctx, "paused", `paused:${intent.id}`,
+    done = notification(ctx, "paused", `paused:${intent.id}`,
       `⏸️ *Pausa automática ${intent.dry_run ? "(seria feita)" : "confirmada"}*\nChip: ${ctx.connectionName} (CHIP${intent.ad_code})\nCampanhas: ${paused.filter((a) => a.object_type === "campaign").length} | Conjuntos: ${paused.filter((a) => a.object_type === "adset").length}\nContas: ${accounts.join(", ")}`);
   }
   await deps.store.updateIntent(intent, {
@@ -395,7 +405,7 @@ async function finalize(ctx: Ctx) {
     status_reason: complete ? null : ctx.unprotected ? "unprotected" : "incomplete",
     attempts: complete ? 0 : intent.attempts + 1,
     next_attempt_at: new Date(deps.now().getTime() + (ctx.outOfBudget ? 0 : deps.config.enforceIntervalMs)).toISOString(),
-  });
+  }, done);
 }
 
 /** Reconexão: só avisa o que ficou pausado. Nunca reativa. */
@@ -412,9 +422,8 @@ async function finishRecovered(ctx: Ctx) {
     ? `Continuam pausados pela automação:\nCampanhas (${names("campaign").length}):\n${names("campaign").slice(0, 20).join("\n")}\nConjuntos (${names("adset").length}):\n${names("adset").slice(0, 20).join("\n")}`
     : unknown.length ? "Nenhuma pausa foi confirmada." : "Nenhum item foi pausado pela automação.";
   const doubt = unknown.length ? `\nPausa enviada SEM confirmação (confira no Gerenciador):\n${unknown.slice(0, 20).join("\n")}` : "";
-  await notify(ctx, "reconnected", `reconnected:${intent.id}`,
-    `✅ *Chip reconectado: ${ctx.connectionName}*\n${list}${doubt}\nNada será reativado automaticamente.`);
-  await deps.store.updateIntent(intent, { next_attempt_at: null });
+  await deps.store.updateIntent(intent, { next_attempt_at: null }, notification(ctx, "reconnected", `reconnected:${intent.id}`,
+    `✅ *Chip reconectado: ${ctx.connectionName}*\n${list}${doubt}\nNada será reativado automaticamente.`));
 }
 
 export async function runExecutor(deps: ExecutorDeps): Promise<RunSummary> {
@@ -443,6 +452,8 @@ export async function runExecutor(deps: ExecutorDeps): Promise<RunSummary> {
     const guard = async (ctx: Ctx, step: () => Promise<unknown>) => {
       if (ctx.lost) return;
       try {
+        await keepAlive(deps, held); // também em passos longos só de banco
+        if ((ctx as Ctx).lost) return;
         await step();
       } catch (e) {
         if (e instanceof LeaseLostError) return lose(ctx);

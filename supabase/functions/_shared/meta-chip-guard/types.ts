@@ -144,7 +144,13 @@ export interface GuardStore {
   releaseLease(i: Intent): Promise<void>;
   /** Última checagem antes de um POST, numa transação: posse, status, chave de emergência e queda atual. */
   authorizeWrite(i: Intent, ttlMs: number, minEvidence: Date): Promise<string>;
-  updateIntent(i: Intent, patch: Partial<Intent>): Promise<Intent | null>;
+  /**
+   * Única escrita do executor na intenção: exige posse vigente e a versão lida. O aviso entra na mesma transação.
+   * null = recusada.
+   */
+  updateIntent(i: Intent, patch: Partial<Intent>, notification?: Notification | null): Promise<Intent | null>;
+  /** Heartbeat: encerra a intenção se aquela queda deixou de ser a atual. null = nada a fazer. */
+  closeOnReconnect(intentId: string, now: Date): Promise<"recovered" | "cancelled" | null>;
 
   listActions(intentId: string): Promise<Action[]>;
   /** Idempotente por idempotency_key e por ação em aberto do objeto. Lança LeaseLostError se a posse mudou. */

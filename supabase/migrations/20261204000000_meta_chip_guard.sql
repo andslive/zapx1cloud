@@ -142,6 +142,8 @@ BEGIN
     EXECUTE format('REVOKE ALL ON public.meta_guard_%I FROM PUBLIC, anon, authenticated, service_role', t);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE ON public.meta_guard_%I TO service_role', t);
   END LOOP;
+  -- a intenção só muda pelas funções abaixo (posse ou contagem travada): nenhum UPDATE direto
+  REVOKE INSERT, UPDATE ON public.meta_guard_intents FROM service_role;
   FOREACH t IN ARRAY ARRAY['intents','actions'] LOOP
     EXECUTE format('GRANT SELECT ON public.meta_guard_%I TO authenticated', t);
     EXECUTE format($p$CREATE POLICY "Admins read own org meta guard" ON public.meta_guard_%I FOR SELECT TO authenticated
@@ -240,7 +242,7 @@ CREATE FUNCTION public.meta_guard_renew_lease(p_intent_id uuid, p_owner text, p_
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
   UPDATE public.meta_guard_intents SET lease_until = clock_timestamp() + make_interval(secs => p_ttl_ms / 1000.0)
-   WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence;
+   WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence AND lease_until > clock_timestamp();
   RETURN FOUND;
 END $$;
 
@@ -258,7 +260,8 @@ RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
 DECLARE i public.meta_guard_intents; s public.meta_guard_streaks; w boolean;
 BEGIN
   SELECT * INTO i FROM public.meta_guard_intents WHERE id = p_intent_id FOR UPDATE;
-  IF NOT FOUND OR i.lease_owner IS DISTINCT FROM p_owner OR i.fence <> p_fence THEN RETURN 'lease_lost'; END IF;
+  IF NOT FOUND OR i.lease_owner IS DISTINCT FROM p_owner OR i.fence <> p_fence
+     OR i.lease_until IS NULL OR i.lease_until <= clock_timestamp() THEN RETURN 'lease_lost'; END IF;
   IF i.dry_run THEN RETURN 'dry_run'; END IF;
   IF i.status NOT IN ('pending', 'enforcing') THEN RETURN 'intent_closed'; END IF;
   SELECT writes_enabled INTO w FROM public.meta_guard_settings WHERE organization_id = i.organization_id;
@@ -272,13 +275,64 @@ BEGIN
   RETURN 'ok';
 END $$;
 
--- Fencing: toda gravação de ação exige a posse ATUAL da intenção. O executor que perdeu a vez não altera nada.
+-- Única escrita do executor na intenção: exige posse vigente, a versão lida e uma transição permitida. O aviso de
+-- resultado entra na mesma transação: executor sem a vez não registra sucesso nem falha.
+CREATE FUNCTION public.meta_guard_update_intent_leased(
+  p_intent_id uuid, p_owner text, p_fence bigint, p_version integer, p_patch jsonb, p_notification jsonb DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE r public.meta_guard_intents;
+BEGIN
+  UPDATE public.meta_guard_intents SET
+    status = COALESCE(p_patch->>'status', status),
+    status_reason = CASE WHEN p_patch ? 'status_reason' THEN p_patch->>'status_reason' ELSE status_reason END,
+    attempts = COALESCE((p_patch->>'attempts')::integer, attempts),
+    next_attempt_at = CASE WHEN p_patch ? 'next_attempt_at' THEN (p_patch->>'next_attempt_at')::timestamptz ELSE next_attempt_at END,
+    version = version + 1, updated_at = now()
+  WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence AND version = p_version
+    AND lease_until > clock_timestamp()
+    AND (COALESCE(p_patch->>'status', status) = status
+         OR (status IN ('pending', 'enforcing') AND p_patch->>'status' IN ('pending', 'enforcing', 'blocked', 'cancelled', 'recovered')))
+  RETURNING * INTO r;
+  IF r.id IS NULL THEN RETURN NULL; END IF;
+  IF p_notification IS NOT NULL AND jsonb_typeof(p_notification) = 'object' THEN
+    INSERT INTO public.meta_guard_notifications (organization_id, kind, dedupe_key, message)
+    VALUES (r.organization_id, p_notification->>'kind', p_notification->>'dedupe_key', p_notification->>'message')
+    ON CONFLICT (dedupe_key) DO NOTHING;
+  END IF;
+  RETURN to_jsonb(r);
+END $$;
+
+-- Reconexão vista pelo heartbeat. Trava a contagem e depois a intenção (mesma ordem de meta_guard_open_intent) e só
+-- encerra se aquela queda deixou de ser a atual. Não depende de version: não se perde numa corrida com o executor.
+CREATE FUNCTION public.meta_guard_close_on_reconnect(p_intent_id uuid, p_now timestamptz)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE i public.meta_guard_intents; s public.meta_guard_streaks; acted boolean;
+BEGIN
+  SELECT * INTO i FROM public.meta_guard_intents WHERE id = p_intent_id;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO s FROM public.meta_guard_streaks WHERE connection_id = i.connection_id FOR UPDATE;
+  IF s.down_id = i.episode_id THEN RETURN NULL; END IF;
+  SELECT * INTO i FROM public.meta_guard_intents WHERE id = p_intent_id FOR UPDATE;
+  IF i.status NOT IN ('pending', 'enforcing', 'held', 'blocked') THEN RETURN NULL; END IF;
+  -- real: sempre avisa a reconexão; simulação: só se houve plano
+  acted := NOT i.dry_run OR EXISTS (SELECT 1 FROM public.meta_guard_actions a WHERE a.intent_id = i.id);
+  UPDATE public.meta_guard_intents SET
+    status = CASE WHEN acted THEN 'recovered' ELSE 'cancelled' END, status_reason = 'reconnected',
+    next_attempt_at = CASE WHEN acted THEN p_now END, version = version + 1, updated_at = now()
+  WHERE id = i.id;
+  RETURN CASE WHEN acted THEN 'recovered' ELSE 'cancelled' END;
+END $$;
+
+-- Fencing: toda gravação de ação exige a posse ATUAL e VIGENTE da intenção. O executor que perdeu a vez não altera nada.
 CREATE FUNCTION public.meta_guard_check_fence()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE f bigint;
+DECLARE f bigint; u timestamptz;
 BEGIN
-  SELECT fence INTO f FROM public.meta_guard_intents WHERE id = NEW.intent_id FOR SHARE;
-  IF f IS DISTINCT FROM NEW.fence THEN RAISE EXCEPTION 'meta_guard_lease_lost' USING ERRCODE = 'P0MG1'; END IF;
+  -- a trava de linha impede que outro assuma entre esta conferência e a gravação
+  SELECT fence, lease_until INTO f, u FROM public.meta_guard_intents WHERE id = NEW.intent_id FOR SHARE;
+  IF f IS DISTINCT FROM NEW.fence OR u IS NULL OR u <= clock_timestamp() THEN
+    RAISE EXCEPTION 'meta_guard_lease_lost' USING ERRCODE = 'P0MG1';
+  END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER meta_guard_actions_fence BEFORE INSERT OR UPDATE ON public.meta_guard_actions
@@ -315,7 +369,9 @@ BEGIN
     'save_meta_guard_streaks(jsonb)', 'touch_meta_guard_heartbeat(uuid, timestamptz)', 'meta_guard_open_intent(jsonb)',
     'meta_guard_claim_intent(uuid, text, integer, timestamptz)', 'meta_guard_renew_lease(uuid, text, bigint, integer)',
     'meta_guard_release_lease(uuid, text, bigint)', 'meta_guard_authorize_write(uuid, text, bigint, integer, timestamptz)',
-    'meta_guard_check_fence()', 'meta_guard_mark_real_activation()'
+    'meta_guard_check_fence()', 'meta_guard_mark_real_activation()',
+    'meta_guard_update_intent_leased(uuid, text, bigint, integer, jsonb, jsonb)',
+    'meta_guard_close_on_reconnect(uuid, timestamptz)'
   ] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION public.%s FROM PUBLIC, anon, authenticated', f);
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.%s TO service_role', f);

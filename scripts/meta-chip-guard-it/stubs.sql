@@ -11,6 +11,22 @@ CREATE FUNCTION public.is_super_admin(u uuid) RETURNS boolean LANGUAGE sql AS 'S
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT SELECT ON public.profiles TO authenticated;
+-- gatilhos que a tabela já tem em produção
+CREATE FUNCTION public.cancel_redundant_update() RETURNS trigger LANGUAGE plpgsql AS
+  $f$ BEGIN IF (NEW IS NOT DISTINCT FROM OLD) THEN RETURN NULL; END IF; RETURN NEW; END; $f$;
+CREATE FUNCTION public.update_updated_at_column() RETURNS trigger LANGUAGE plpgsql AS
+  $f$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $f$;
+CREATE TRIGGER trigger_evolution_instances_cancel_redundant_update BEFORE UPDATE ON public.evolution_instances
+  FOR EACH ROW EXECUTE FUNCTION public.cancel_redundant_update();
+CREATE TRIGGER update_evolution_instances_updated_at BEFORE UPDATE ON public.evolution_instances
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 \i /it/migration.sql
+\i /it/ordering.sql
+-- só no teste: o relógio do banco acompanha o relógio controlado do teste
+CREATE TABLE public.it_clock (ms bigint NOT NULL);
+INSERT INTO public.it_clock VALUES (0);
+GRANT SELECT ON public.it_clock TO anon, authenticated, service_role;
+CREATE OR REPLACE FUNCTION public.evolution_state_clock() RETURNS timestamptz LANGUAGE sql VOLATILE AS
+  'SELECT clock_timestamp() + make_interval(secs => (SELECT ms FROM public.it_clock) / 1000.0)';
 RESET ROLE;
 ALTER ROLE authenticator PASSWORD 'x';

@@ -79,13 +79,8 @@ async function recordForOrg(deps: RecordDeps, settings: Settings, observations: 
 
     if (obs.kind === "connected") {
       for (const i of mine) {
-        // real: sempre avisa a reconexão; simulação: só se houve plano
-        const acted = !i.dry_run || (await store.listActions(i.id)).length > 0;
-        await store.updateIntent(i, {
-          status: acted ? "recovered" : "cancelled", status_reason: "reconnected",
-          next_attempt_at: acted ? now.toISOString() : null,
-        });
-        deps.log("intent_closed_on_reconnect", { connection_id: obs.connection_id, intent: i.id });
+        const status = await store.closeOnReconnect(i.id, now);
+        if (status) deps.log("intent_closed_on_reconnect", { connection_id: obs.connection_id, intent: i.id, status });
       }
       continue;
     }
