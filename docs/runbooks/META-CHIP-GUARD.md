@@ -43,7 +43,7 @@ estado mais novo é descartado.
 | heartbeat | `/instance/status` | início da consulta; recusada não gera alerta, presença, ghost nem guard |
 | webhook, evento de conexão | responde já; em segundo plano (`EdgeRuntime.waitUntil`) consulta `/instance/status` (8 s) | início da consulta; inconclusivo não grava |
 | webhook, mensagem | não consulta nem grava estado; só trata como conectada em memória; telefone gravado em segundo plano | o heartbeat reconcilia (~1 min) |
-| webhook, QR | guarda o QR; `qr_pending` só se não estiver `connected` | hora da gravação |
+| webhook, QR | guarda o QR; `qr_pending` só se o status não for `connected`, `online` nem `disconnected` | hora do recebimento, só com a ordenação ativa |
 | proxy, sincronizar | `/instance/list` | início da consulta |
 | proxy, conectar | guarda o QR; `qr_pending` | início do pedido |
 | `uazapi-send`, saúde do webhook, arquivar, painel, inserts | não gravam estado de conexão | — |
@@ -267,7 +267,8 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
 - Guard desligado por dias e religado sem atualizar `activated_at`: quedas do intervalo contam como novas e pausam.
 - Autorização e POST não são uma operação só: a chave de emergência ou a reconexão logo depois da autorização não
   recolhem aquele POST.
-- QR que chega atrasado para instância não conectada ainda grava `qr_pending` pela hora da gravação.
+- Evento de QR não muda instância já `disconnected` (antes passava a `qr_pending`): quem marca `qr_pending` ao reconectar
+  é o botão conectar. O QR continua guardado e exibido.
 - Consulta da UazAPI que devolva estado velho não é detectável.
 - `qr_code` não é ordenado: um QR antigo pode substituir um mais novo na tela (já é assim hoje).
 - Evento de queda sem resposta da consulta abre suspeita (como hoje); o alerta só sai se duas consultas diretas

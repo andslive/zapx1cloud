@@ -467,10 +467,10 @@ Deno.serve(async (req) => {
 
       // a lista vale pelo instante em que foi pedida: estado observado depois disso não é sobrescrito
       const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[whatsapp-proxy] ${event}`, fields));
-      const askedAt = observedNow(order).toISOString();
+      const askedAt = observedNow(order);
       const res = await waFetch(config, "/instance/list", { method: "GET" }, undefined, true);
       // sem ordenação a lista não grava estado: a sincronização do heartbeat chamada acima é quem atualiza
-      if (res.ok && Array.isArray(res.body) && order.mode === "ready") {
+      if (res.ok && Array.isArray(res.body)) {
         for (const item of res.body) {
           const parsed = parseInstanceFromList(item, 'uazapi');
           if (parsed.uuid) {
@@ -478,11 +478,13 @@ Deno.serve(async (req) => {
             // `sync_instances` (nenhuma sincronização automática/manual
             // pode reativar o campo `status` de uma conexão retirada da
             // operação).
-            await supabase.from("evolution_instances")
-              .update({ status: parsed.status, pending_observed_at: askedAt })
-              .eq("instance_id", parsed.uuid)
-              .eq("organization_id", orgId)
-              .is("archived_at", null);
+            await writeOrderedState(
+              supabase,
+              order,
+              (query) => query.eq("instance_id", parsed.uuid).eq("organization_id", orgId).is("archived_at", null),
+              askedAt,
+              { status: parsed.status },
+            );
           }
         }
       }

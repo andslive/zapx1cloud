@@ -880,17 +880,22 @@ export async function scheduleConnectionCheck(
   }
 }
 
-/** QR sempre é guardado; um evento de QR atrasado não tira do ar uma instância conectada */
+/**
+ * QR sempre é guardado. O evento não traz horário e pode chegar atrasado: nunca substitui um estado vindo de consulta
+ * (conectada ou desconectada). Só marca `qr_pending` nos demais, com a ordenação ativa.
+ */
 export async function applyQrEvent(supabase: any, instanceId: string, qr: string) {
   await supabase.from("evolution_instances")
     .update({ qr_code: qr, qr_code_updated_at: new Date().toISOString() })
     .eq("id", instanceId);
   const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[uazapi-webhook] ${event}`, fields));
-  if (order.mode !== "ready") return;
-  await supabase.from("evolution_instances")
-    .update({ status: "qr_pending" })
-    .eq("id", instanceId)
-    .or("status.is.null,status.neq.connected");
+  await writeOrderedState(
+    supabase,
+    order,
+    (query) => query.eq("id", instanceId).or("status.is.null,status.not.in.(connected,online,disconnected)"),
+    observedNow(order),
+    { status: "qr_pending" },
+  );
 }
 
 /**

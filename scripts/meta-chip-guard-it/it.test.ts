@@ -1027,14 +1027,36 @@ it("W: queda confirmada pela consulta grava e levanta uma só suspeita", async (
   assertEquals([await instState(81), await suspicions()], ["disconnected:DISCONNECTED", 1]);
 });
 
-it("W: QR atrasado não derruba conectada; QR com a instância caída continua exibido", async () => {
+it("W: QR atrasado não substitui conectada nem desconectada; o QR continua guardado", async () => {
   await setup([81]);
   await heartbeat();
-  await webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), "qr-velho");
-  assertEquals([(await instanceRow(81)).status, (await instanceRow(81)).qr_code], ["connected", "qr-velho"]);
+  const qr = (code: string) => webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), code);
+  const row = async () => { const r = await instanceRow(81); return [r.status, r.qr_code]; };
+  await qr("qr-1");
+  assertEquals(await row(), ["connected", "qr-1"]);
   await beats({ 81: "down" }, 1);
-  await webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), "qr-novo");
-  assertEquals((await instanceRow(81)).status, "qr_pending");
+  await qr("qr-2");
+  assertEquals(await row(), ["disconnected", "qr-2"]);
+  await sql(`update public.evolution_instances set status='created' where id='${uuid(81)}'`);
+  await qr("qr-3");
+  assertEquals(await row(), ["qr_pending", "qr-3"]);
+  await sql(`update public.evolution_instances set status=null where id='${uuid(81)}'`);
+  await qr("qr-4");
+  assertEquals(await row(), ["qr_pending", "qr-4"]);
+});
+
+it("W: sem o gatilho o evento de QR guarda o código e não toca no status", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql(`update public.evolution_instances set status='created' where id='${uuid(81)}'`);
+  await trigger("DISABLE");
+  try {
+    await webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), "qr-sem-ordem");
+    const r = await instanceRow(81);
+    assertEquals([r.status, r.qr_code], ["created", "qr-sem-ordem"]);
+  } finally {
+    await trigger("ENABLE");
+  }
 });
 
 it("W: mensagem não consulta nem grava estado; o heartbeat reconcilia no ciclo seguinte", async () => {

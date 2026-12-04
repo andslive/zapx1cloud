@@ -42,16 +42,20 @@ export async function loadStateOrder(db: any, log: (event: string, fields: Recor
 
 export const observedNow = (order: StateOrder) => new Date(Date.now() + order.offsetMs);
 
+/** id da instância, ou os filtros da gravação */
+export type StateTarget = string | ((query: any) => any);
+
 export async function writeInstanceState(
   db: any,
   order: StateOrder,
-  id: string,
+  target: StateTarget,
   observedAt: Date,
   patch: Record<string, unknown>,
 ): Promise<StateWrite> {
   // `absent` não tem a coluna ou o gatilho; nos demais o horário é declarado (sem as colunas, a gravação falha)
   const payload = order.mode === "absent" ? patch : { ...patch, pending_observed_at: observedAt.toISOString() };
-  const { data, error } = await db.from("evolution_instances").update(payload).eq("id", id).select("*");
+  const update = db.from("evolution_instances").update(payload);
+  const { data, error } = await (typeof target === "string" ? update.eq("id", target) : target(update)).select("*");
   if (error) {
     console.error("[instance-state] write failed:", error.code ?? error.message);
     return { result: "error" };
@@ -63,10 +67,10 @@ export async function writeInstanceState(
 export async function writeOrderedState(
   db: any,
   order: StateOrder,
-  id: string,
+  target: StateTarget,
   observedAt: Date,
   patch: Record<string, unknown>,
 ): Promise<StateWrite> {
   if (order.mode !== "ready") return { result: "skipped" };
-  return await writeInstanceState(db, order, id, observedAt, patch);
+  return await writeInstanceState(db, order, target, observedAt, patch);
 }
