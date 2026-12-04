@@ -42,7 +42,7 @@ estado mais novo é descartado.
 |---|---|---|
 | heartbeat | `/instance/status` | início da consulta; recusada não gera alerta, presença, ghost nem guard |
 | webhook, evento de conexão | responde já; em segundo plano (`EdgeRuntime.waitUntil`) consulta `/instance/status` (8 s) | início da consulta; inconclusivo não grava |
-| webhook, mensagem | não consulta nem grava estado; só trata como conectada em memória | o heartbeat reconcilia (~1 min) |
+| webhook, mensagem | não consulta nem grava estado; só trata como conectada em memória; telefone gravado em segundo plano | o heartbeat reconcilia (~1 min) |
 | webhook, QR | guarda o QR; `qr_pending` só se não estiver `connected` | hora da gravação |
 | proxy, sincronizar | `/instance/list` | início da consulta |
 | proxy, conectar | guarda o QR; `qr_pending` | início do pedido |
@@ -50,16 +50,28 @@ estado mais novo é descartado.
 
 - A UazAPI não informa horário de emissão nem sequência no evento `connection` (documentação), por isso o texto do evento
   não é gravado. Evento de queda sem resposta da consulta ainda abre a suspeita de alerta.
-- Sem a migration, todos gravam sem a coluna, como hoje (sem proteção de ordem), o heartbeat responde
-  `state_ordering: false` e o guard não recebe observações.
+- `evolution_state_clock()` só devolve horário com o gatilho presente e ativo. Webhook e proxy gravam estado
+  **somente** nesse caso. Situações:
+
+| Situação | heartbeat | webhook e proxy | guard |
+|---|---|---|---|
+| pronta | grava ordenado | gravam ordenado | ativo |
+| ausente (sem migration, ou gatilho removido/desabilitado) | grava como hoje (é o único reconciliador) | não gravam estado; o QR continua guardado | parado; o banco recusa autorizar |
+| relógio ilegível (erro) | declara horário envelhecido em 5 s; o gatilho ordena | não gravam | parado |
+
+  O heartbeat responde `state_ordering: false` nas duas últimas, e há o log `state_ordering_not_ready` (no máximo um
+  por situação a cada 10 min por isolate). Mensagens não consultam o relógio.
 - Custo: o heartbeat faz 1 gravação a mais por instância por tick; evento de conexão faz 1 consulta; sincronizar passa a
   datar (e gravar) todas as linhas listadas.
-- Consultas de evento: uma por instância em voo (eventos durante ela pedem só mais uma rodada), no máximo 5 por isolate.
-  A deduplicação é por isolate; consulta repetida entre isolates é inofensiva pela ordenação. Nada é persistido: se o
-  trabalho for interrompido, o heartbeat grava o estado e abre a suspeita no ciclo seguinte.
+- Consultas de evento: uma por instância em voo (eventos durante ela pedem só mais uma rodada, até 3), no máximo 5 por
+  isolate. `/instance/status` tem prazo de 8 s e cada chamada ao banco do trabalho de fundo, 5 s. A vaga só é liberada
+  por quem a ocupou. A deduplicação é por isolate (não é global); consulta repetida entre isolates é inofensiva pela
+  ordenação, e o volume observado de eventos de conexão é baixo. Nada é persistido: se o trabalho for interrompido ou
+  pulado pelo teto, o heartbeat grava o estado e abre a suspeita no ciclo seguinte.
 - Instância marcada como não conectada que recebe mensagens só volta a `connected` quando o heartbeat (ou um evento de
-  conexão) tiver resposta. Enquanto isso, envio manual, `webhook-receiver` e avisos administrativos, que escolhem por
-  status, não a usam. As respostas do atendimento não filtram por esse status.
+  conexão) tiver resposta. Funil, Aguardar Resposta, comprovante, IA e o envio manual de conversa já vinculada à
+  conexão não dependem desse status. Só quem **escolhe** uma instância por status a ignora nesse intervalo: envio manual
+  de conversa sem conexão vinculada, `webhook-receiver` sem instância preferida, pós-venda e avisos administrativos.
 
 ## Posse da intenção
 
@@ -120,33 +132,79 @@ usuário e atribuir contas.
 
 ## Publicação em simulação (ordem)
 
-Pré-condição: heartbeat publicado ainda igual à base `2e68d1f`. **`origin/main` não contém o heartbeat publicado: publicar
-sempre do commit aprovado desta branch.**
+Nada daqui é executado sem autorização para o hash exato. **`origin/main` não contém o heartbeat publicado: publicar
+sempre do commit aprovado desta branch.** Nunca `supabase db push` nem `--prune`.
 
-Etapa A, estado das conexões (pode ir sozinha, guard desligado):
+Preparação (leitura):
 
-1. Aplicar **somente** `20261204100000_instance_state_ordering.sql`, em transação única, antes das funções (nunca
-   `db push`).
-2. Publicar `uazapi-heartbeat`, depois `uazapi-webhook` (`--no-verify-jwt`, como hoje) e `whatsapp-proxy`, sem variáveis.
-   Conferir: heartbeat 200 com `state_ordering: true`, mensagem recebida processada, sincronizar funcionando.
+```bash
+export REF=ydunpoqdhijhnrarohiz COMMIT=<hash aprovado>
+cd /opt/x1zap/zapx1cloud && git fetch origin
+git worktree add --detach /tmp/crm-agent-runs/publish-meta-guard "$COMMIT"
+cd /tmp/crm-agent-runs/publish-meta-guard && git rev-parse HEAD
+supabase link --project-ref $REF
+supabase functions list --project-ref $REF   # esperado antes: heartbeat 230, webhook 269, whatsapp-proxy 229
+```
 
-Etapa B, guard em simulação:
+Versão diferente da esperada: parar e reconferir a base antes de publicar.
 
-1. Aplicar `20261204000000_meta_chip_guard.sql`, em transação única.
-2. Publicar `meta-chip-guard` (o heartbeat já publicado na etapa A fica inativo para o guard até a variável).
-3. Cadastrar contas, tokens e códigos de chip (conferidos um a um):
+### Etapa A — conexões (guard desligado)
+
+1. Migration de ordem, sozinha e em transação única:
+
+```bash
+{ echo 'BEGIN;'; cat supabase/migrations/20261204100000_instance_state_ordering.sql; echo 'COMMIT;'; } > /tmp/ordering.sql
+supabase db query --linked -f /tmp/ordering.sql
+supabase db query --linked "select public.evolution_state_clock() is not null as pronta;"   # true
+```
+
+2. Funções, uma por vez, nesta ordem:
+
+```bash
+supabase functions deploy uazapi-heartbeat --project-ref $REF
+supabase functions deploy uazapi-webhook --project-ref $REF --no-verify-jwt
+supabase functions deploy whatsapp-proxy --project-ref $REF
+```
+
+3. Conferir: resposta do cron do heartbeat 200 com `state_ordering: true` (em `net._http_response`); mensagem recebida
+   processada; evento de conexão atualiza o status; QR exibido; botão sincronizar; envio manual; nenhum
+   `state_ordering_not_ready` nos logs.
+
+```bash
+supabase db query --linked "select status_code, left(content,200), created from net._http_response where content like '%state_ordering%' order by created desc limit 3;"
+```
+
+### Etapa B — guard em DRY_RUN (autorização própria)
+
+1. Migration do guard:
+
+```bash
+{ echo 'BEGIN;'; cat supabase/migrations/20261204000000_meta_chip_guard.sql; echo 'COMMIT;'; } > /tmp/guard.sql
+supabase db query --linked -f /tmp/guard.sql
+```
+
+2. `supabase functions deploy meta-chip-guard --project-ref $REF` (o heartbeat da etapa A fica inativo para o guard
+   até as variáveis).
+3. No SQL Editor (nunca em arquivo ou shell): contas e token **somente `ads_read`** (seção "Token da Meta"), códigos de
+   chip conferidos um a um e a organização, com `writes_enabled` falso:
 
 ```sql
 INSERT INTO meta_guard_chip_codes (connection_id, organization_id, ad_code, status, confirmed_by)
 VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
+INSERT INTO meta_guard_settings (organization_id, activated_at, writes_enabled) VALUES ('<org>', now(), false);
 ```
 
-4. `INSERT INTO meta_guard_settings (organization_id, activated_at) VALUES ('<org>', now());` (`writes_enabled` fica false)
-5. Definir **primeiro** `META_CHIP_GUARD_DRY_RUN=true` (explícito) e depois `META_CHIP_GUARD_ENABLED=true`.
+4. Variáveis, **nesta ordem**:
+
+```bash
+supabase secrets set META_CHIP_GUARD_DRY_RUN=true --project-ref $REF
+supabase secrets set META_CHIP_GUARD_ENABLED=true --project-ref $REF
+```
 
 Conferir antes de considerar a simulação no ar (qualquer item diferente: `ENABLED=false`):
 
-- resposta de `meta-chip-guard`: `enabled: true, dry_run: true, writes: 0`; sem log `misconfigured`;
+- resposta de `meta-chip-guard` (em `net._http_response` ou nos logs): `enabled: true, dry_run: true, writes: 0`; sem log
+  `misconfigured`;
 - `SELECT organization_id, writes_enabled, real_activated_at FROM meta_guard_settings;` → `false` e nulo;
 - `SELECT count(*) FROM meta_guard_actions WHERE write_sent OR NOT dry_run;` → 0.
 
@@ -168,18 +226,32 @@ Aprovação do passivo (só quedas já existentes): `SELECT meta_guard_approve_i
 
 ## Rollback
 
-Guard:
+Guard (não afeta atendimento):
 
-1. Parar escritas na hora: `UPDATE meta_guard_settings SET writes_enabled = false;` (um POST já em voo não é recolhível).
-2. `META_CHIP_GUARD_ENABLED=false` (ou ausente).
-3. As tabelas podem ficar.
+1. `UPDATE meta_guard_settings SET writes_enabled = false;` (um POST já em voo não é recolhível).
+2. `supabase secrets set META_CHIP_GUARD_ENABLED=false --project-ref $REF`
+3. As tabelas e a função podem ficar.
 
-Estado das conexões, por componente (cada função volta sozinha para o código de `2e68d1f`):
+Funções, cada uma voltando sozinha para `2e68d1f`. **Primeiro as funções, só depois o banco:**
 
-1. `uazapi-webhook` (manter `--no-verify-jwt`), `whatsapp-proxy`, `uazapi-heartbeat`.
-2. Só depois, se necessário: `DROP TRIGGER aa_evolution_instances_state_order ON public.evolution_instances;`
-   `DROP FUNCTION public.evolution_instance_state_order(); DROP FUNCTION public.evolution_state_clock();`
-   As colunas podem ficar. Funções novas sem a migration voltam a gravar sem a coluna.
+```bash
+git -C /opt/x1zap/zapx1cloud worktree add --detach /tmp/crm-agent-runs/rollback-2e68d1f 2e68d1f
+cd /tmp/crm-agent-runs/rollback-2e68d1f && supabase link --project-ref $REF
+supabase functions deploy uazapi-webhook --project-ref $REF --no-verify-jwt   # só o componente com problema
+supabase functions deploy whatsapp-proxy --project-ref $REF
+supabase functions deploy uazapi-heartbeat --project-ref $REF
+```
+
+Banco, só se necessário (as colunas podem ficar):
+
+```sql
+DROP TRIGGER aa_evolution_instances_state_order ON public.evolution_instances;
+DROP FUNCTION public.evolution_instance_state_order();
+DROP FUNCTION public.evolution_state_clock();
+```
+
+Se o gatilho for removido ou desabilitado com as funções novas ainda publicadas: webhook e proxy param de gravar estado,
+o heartbeat segue gravando e o guard fica parado. Atendimento continua.
 
 O que foi pausado não volta sozinho:
 
