@@ -1121,6 +1121,23 @@ it("401 numa instância antes conectada: um aviso de monitoramento, nenhuma paus
   assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
 });
 
+it("W: resposta contraditória (connected=false sem os demais sinais) não grava queda", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql("delete from public.connection_disconnect_episodes");
+  uaz.set("tok81", "partial");
+  await connectionEvent(81, "open");
+  assertEquals([await instState(81), await suspicions()], ["connected:CONNECTED", 0]);
+});
+
+it("sem a migration de ordenação o guard não conta queda nem pausa", async () => {
+  await setup([81]);
+  await heartbeat();
+  broken.noClock = true;
+  await beats({ 81: "down" }, 6);
+  assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
+});
+
 it("nenhum POST de toda a suíte pediu outra coisa que não PAUSED", async () => {
   assert(everPosted.length > 20);
   assertEquals([...new Set(everPosted)], ["status=PAUSED"]);

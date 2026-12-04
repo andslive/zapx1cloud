@@ -50,7 +50,8 @@ estado mais novo é descartado.
 
 - A UazAPI não informa horário de emissão nem sequência no evento `connection` (documentação), por isso o texto do evento
   não é gravado. Evento de queda sem resposta da consulta ainda abre a suspeita de alerta.
-- Sem a migration, todos gravam sem a coluna (sem proteção de ordem). O heartbeat responde `state_ordering: false`.
+- Sem a migration, todos gravam sem a coluna, como hoje (sem proteção de ordem), o heartbeat responde
+  `state_ordering: false` e o guard não recebe observações.
 - Custo: o heartbeat faz 1 gravação a mais por instância por tick; evento de conexão faz 1 consulta; sincronizar passa a
   datar (e gravar) todas as linhas listadas.
 
@@ -74,6 +75,7 @@ UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum
 |---|---|---|
 | `META_CHIP_GUARD_ENABLED` | `false` | só `true` liga |
 | `META_CHIP_GUARD_DRY_RUN` | `true` | só `false` permite escrita |
+| `META_CHIP_GUARD_NOTIFY_IN_DRY_RUN` | `false` | só `true` envia avisos em simulação |
 | `META_CHIP_GUARD_CONFIRMATIONS` | `4` | mínimo 4 |
 | `META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD` / `_WINDOW_MINUTES` | `4` / `10` | só alerta |
 | `META_CHIP_GUARD_GRAPH_VERSION` | `v27.0` | |
@@ -178,6 +180,9 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
   recolhem aquele POST.
 - QR que chega atrasado para instância não conectada ainda grava `qr_pending` pela hora da gravação.
 - Consulta da UazAPI que devolva estado velho não é detectável.
+- `qr_code` não é ordenado: um QR antigo pode substituir um mais novo na tela (já é assim hoje).
+- Evento de queda sem resposta da consulta abre suspeita (como hoje); o alerta só sai se duas consultas diretas
+  confirmarem.
 - Listagem da Meta é limitada a 40 páginas de 200 objetos por chamada; acima disso a conta é tratada como falha (alerta).
 - Chip que passa a responder 401 continua exibido como conectado e não é pausado; com o guard ligado sai um aviso
   "monitoramento indisponível" por dia (em simulação, só se os avisos de simulação estiverem ligados).
