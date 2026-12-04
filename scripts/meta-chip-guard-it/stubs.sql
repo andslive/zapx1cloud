@@ -28,6 +28,8 @@ CREATE TABLE public.it_clock (ms bigint NOT NULL);
 INSERT INTO public.it_clock VALUES (0);
 GRANT SELECT ON public.it_clock TO anon, authenticated, service_role;
 CREATE OR REPLACE FUNCTION public.evolution_state_clock() RETURNS timestamptz LANGUAGE sql VOLATILE AS
-  'SELECT clock_timestamp() + make_interval(secs => (SELECT ms FROM public.it_clock) / 1000.0)';
+  'SELECT clock_timestamp() + make_interval(secs => (SELECT ms FROM public.it_clock) / 1000.0)
+    WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = ''public.evolution_instances''::regclass
+      AND t.tgname = ''aa_evolution_instances_state_order'' AND t.tgenabled IN (''O'', ''A''))';
 RESET ROLE;
 ALTER ROLE authenticator PASSWORD 'x';

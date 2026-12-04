@@ -45,7 +45,7 @@ const lag = { uaz: 0, meta: 0, db: 0, webhook: 0 };
 const script = new Map<string, { mode: Mode; delay: number }[]>();
 const stats = { db: 0, firstPostAt: 0 };
 /** falhas injetadas no banco: sem a migration de ordem; gravação da instância falhando */
-const broken = { noClock: false, instanceWrite: false };
+const broken = { noClock: false, clockError: false, instanceWrite: false };
 /** resposta de /instance/list (botão sincronizar) e de /instance/connect */
 const list = { items: [] as Record<string, unknown>[], delay: 0, connectQr: false };
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -111,6 +111,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     stats.db++;
     if (lag.db) await pause(lag.db);
     if (broken.noClock && url.pathname.endsWith("/rpc/evolution_state_clock")) return Response.json({ code: "PGRST202" }, { status: 404 });
+    if (broken.clockError && url.pathname.endsWith("/rpc/evolution_state_clock")) return Response.json({ code: "XX000" }, { status: 500 });
     if (broken.instanceWrite && url.pathname.endsWith("/evolution_instances") && (req?.method ?? init.method) === "PATCH") {
       return Response.json({ code: "XX000", message: "falha injetada" }, { status: 500 });
     }
@@ -182,7 +183,7 @@ async function setup(chips: number[], opts: { dryRun?: boolean; writes?: boolean
   await sql(`insert into public.organizations (id, name, admin_status_notify_phone, admin_status_alerts_enabled) values
     ('${ORG}','a','5511999990000',true), ('${ORG2}','b','5511999990001',true)`);
   uaz.clear(); script.clear(); Object.assign(lag, { uaz: 0, meta: 0, db: 0, webhook: 0 }); meta.loseResponse.clear(); meta.campaigns = []; meta.adsets = []; meta.posts = []; meta.fail.clear(); meta.down = false; meta.onPost = null;
-  sentMessages.length = 0; guardResponses = []; broken.noClock = broken.instanceWrite = false;
+  sentMessages.length = 0; guardResponses = []; broken.noClock = broken.clockError = broken.instanceWrite = false;
   Object.assign(list, { items: [], delay: 0, connectQr: false });
   const instance = (id: number, name: string, org = ORG) =>
     sql(`insert into public.evolution_instances (id, organization_id, name, instance_id, instance_token, provider, status, last_real_whatsapp_state, phone_number)
@@ -1136,16 +1137,72 @@ it("C: heartbeat, webhook e botão ao mesmo tempo terminam no estado da consulta
   assertEquals([await instState(81), await instState(82)], ["disconnected:DISCONNECTED", "connected:CONNECTED"]);
 });
 
-it("legado (sem a migration): botão e evento de conexão continuam gravando", async () => {
+it("sem a migration: botão e evento de conexão não gravam estado; o heartbeat continua reconciliando", async () => {
   await setup([81]);
   await heartbeat();
   broken.noClock = true;
   list.items = [listItem(81, "disconnected")];
   await sync();
-  assertEquals((await instanceRow(81)).status, "disconnected");
-  uaz.set("tok81", "up");
-  await connectionEvent(81, "open");
+  assertEquals((await instanceRow(81)).status, "connected", "a lista não grava sem ordenação");
+  uaz.set("tok81", "down");
+  await connectionEvent(81, "close");
+  assertEquals(await instState(81), "connected:CONNECTED", "o webhook não grava sem ordenação");
+  const beat = await heartbeat({ 81: "down" });
+  assertEquals([beat.body.state_ordering, await instState(81)], [false, "disconnected:DISCONNECTED"]);
+});
+
+const trigger = (action: "ENABLE" | "DISABLE") =>
+  sql(`alter table public.evolution_instances ${action} trigger aa_evolution_instances_state_order`);
+
+it("rollback parcial (gatilho desabilitado, função presente): ninguém além do heartbeat grava e o guard fica parado", async () => {
+  await setup([81]);
+  await heartbeat();
+  await trigger("DISABLE");
+  try {
+    assertEquals(await sql("select public.evolution_state_clock() is null"), "t");
+    list.items = [listItem(81, "disconnected")];
+    await sync();
+    uaz.set("tok81", "down");
+    await connectionEvent(81, "close");
+    list.connectQr = true;
+    await connect(81);
+    assertEquals(await instState(81), "connected:CONNECTED");
+    await beats({ 81: "down" }, 6);
+    assertEquals(await instState(81), "disconnected:DISCONNECTED");
+    assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
+    assertEquals(await sql("select pending_observed_at is null from public.evolution_instances where name='chip81'"), "t");
+  } finally {
+    await trigger("ENABLE");
+  }
+});
+
+it("ordenação removida no meio da execução: o banco recusa a autorização seguinte e nada mais vai à Meta", async () => {
+  await setup([81, 82]);
+  await heartbeat();
+  meta.onPost = async () => { meta.onPost = null; await trigger("DISABLE"); };
+  try {
+    await beats({ 81: "down", 82: "down" }, 4);
+    assertEquals(meta.posts.length, 1);
+    assert(JSON.stringify(guardResponses.at(-1)?.body.skipped).includes("ordering_unavailable"), JSON.stringify(guardResponses.at(-1)));
+    assertEquals(await count("select count(*) from public.meta_guard_actions where write_sent"), 1);
+  } finally {
+    await trigger("ENABLE");
+  }
+  await beats({}, 3);
+  assertEquals([st("90000081"), st("90000082")], ["PAUSED", "PAUSED"], "com a ordenação de volta a pausa obrigatória segue");
+});
+
+it("relógio ilegível: webhook não grava, guard não conta e o heartbeat declara o horário envelhecido", async () => {
+  await setup([81]);
+  await heartbeat();
+  broken.clockError = true;
+  uaz.set("tok81", "down");
+  await connectionEvent(81, "close");
   assertEquals(await instState(81), "connected:CONNECTED");
+  const beat = await heartbeat({ 81: "down" });
+  assertEquals([beat.body.state_ordering, await instState(81)], [false, "disconnected:DISCONNECTED"]);
+  await beats({ 81: "down" }, 6);
+  assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
 });
 
 it("H: reconexão com o POST em trânsito: o resultado tardio fica registrado, sem reabrir nem pausar mais", async () => {
