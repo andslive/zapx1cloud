@@ -1036,22 +1036,73 @@ it("W: QR atrasado não derruba conectada; QR com a instância caída continua e
   assertEquals((await instanceRow(81)).status, "qr_pending");
 });
 
-it("W: mensagem recebida só marca conectada no banco se a consulta confirmar; processamento segue como antes", async () => {
+it("W: mensagem não consulta nem grava estado; o heartbeat reconcilia no ciclo seguinte", async () => {
   await setup([81]);
   await heartbeat();
   await beats({ 81: "down" }, 1);
-  await sql("update public.evolution_instances set state_observed_at = now() - interval '5 minutes'");
   const db = supabaseClient("http://sb.local", SERVICE);
   const held = await instanceRow(81);
-  await syncClock();
+  const before = uazCalls;
+  for (let i = 0; i < 10; i++) await webhook.autoCorrectInstance(db, { ...held }, "message", "");
   await webhook.autoCorrectInstance(db, held, "message", "5511999990000@s.whatsapp.net");
-  assertEquals([held.status, await instState(81)], ["connected", "disconnected:DISCONNECTED"]);
+  assertEquals([uazCalls - before, held.status, await instState(81)], [0, "connected", "disconnected:DISCONNECTED"]);
   uaz.set("tok81", "up");
-  advance(30_000);
-  await sql("update public.evolution_instances set state_observed_at = now() - interval '5 minutes'");
-  await syncClock();
-  await webhook.autoCorrectInstance(db, await instanceRow(81), "message", "");
+  advance(61_000);
+  await heartbeat();
   assertEquals(await instState(81), "connected:CONNECTED");
+});
+
+it("W: instância em qr_pending volta a connected pelo heartbeat, sem depender do webhook", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql(`update public.evolution_instances set status='qr_pending' where id='${uuid(81)}'`);
+  advance(61_000);
+  await heartbeat();
+  assertEquals((await instanceRow(81)).status, "connected");
+});
+
+it("W: consulta de evento de conexão interrompida não deixa pendência: o heartbeat grava e abre a suspeita", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql("delete from public.connection_disconnect_episodes");
+  advance(61_000);
+  // a consulta do webhook nunca volta (equivale ao isolate encerrado antes de gravar)
+  script.set("tok81", [{ mode: "hang", delay: 0 }]);
+  await syncClock();
+  const lost = webhook.scheduleConnectionCheck(supabaseClient("http://sb.local", SERVICE), await instanceRow(81), "connected");
+  await pause(300);
+  uaz.set("tok81", "down");
+  advance(2_000);
+  await heartbeat();
+  assertEquals([await instState(81), await suspicions()], ["disconnected:DISCONNECTED", 1]);
+  await lost; // quando termina (prazo de 8 s), não altera o que o heartbeat gravou
+  assertEquals(await instState(81), "disconnected:DISCONNECTED");
+});
+
+it("W: consulta lenta de evento antigo não sobrescreve o heartbeat mais novo", async () => {
+  await setup([81]);
+  await heartbeat();
+  advance(61_000);
+  script.set("tok81", [{ mode: "up", delay: 2500 }]);
+  await syncClock();
+  const older = webhook.scheduleConnectionCheck(supabaseClient("http://sb.local", SERVICE), await instanceRow(81), "connected");
+  await pause(300);
+  advance(2_000);
+  uaz.set("tok81", "down");
+  await heartbeat();
+  await older;
+  assertEquals(await instState(81), "disconnected:DISCONNECTED");
+});
+
+it("DRY_RUN não declarado: o guard fica parado, sem contagem, intenção ou POST", async () => {
+  await setup([81]);
+  await heartbeat();
+  for (const value of ["", "TRUE", "1"]) {
+    env("DRY_RUN", value);
+    await beats({ 81: "down" }, 5);
+  }
+  assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
+  assertEquals(await sql(`select streak from public.meta_guard_streaks where connection_id='${uuid(81)}'`), "0");
 });
 
 it("C: QR pedido antes de uma conexão mais nova não volta a instância para qr_pending", async () => {

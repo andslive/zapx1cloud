@@ -41,8 +41,8 @@ estado mais novo é descartado.
 | Caminho | Observação | Ordenação |
 |---|---|---|
 | heartbeat | `/instance/status` | início da consulta; recusada não gera alerta, presença, ghost nem guard |
-| webhook, evento de conexão | o evento só dispara `/instance/status` (8 s) | início da consulta; inconclusivo não grava |
-| webhook, mensagem de instância não conectada | idem (5 s), no máximo a cada 20 s | idem; o processamento da mensagem não mudou |
+| webhook, evento de conexão | responde já; em segundo plano (`EdgeRuntime.waitUntil`) consulta `/instance/status` (8 s) | início da consulta; inconclusivo não grava |
+| webhook, mensagem | não consulta nem grava estado; só trata como conectada em memória | o heartbeat reconcilia (~1 min) |
 | webhook, QR | guarda o QR; `qr_pending` só se não estiver `connected` | hora da gravação |
 | proxy, sincronizar | `/instance/list` | início da consulta |
 | proxy, conectar | guarda o QR; `qr_pending` | início do pedido |
@@ -54,6 +54,12 @@ estado mais novo é descartado.
   `state_ordering: false` e o guard não recebe observações.
 - Custo: o heartbeat faz 1 gravação a mais por instância por tick; evento de conexão faz 1 consulta; sincronizar passa a
   datar (e gravar) todas as linhas listadas.
+- Consultas de evento: uma por instância em voo (eventos durante ela pedem só mais uma rodada), no máximo 5 por isolate.
+  A deduplicação é por isolate; consulta repetida entre isolates é inofensiva pela ordenação. Nada é persistido: se o
+  trabalho for interrompido, o heartbeat grava o estado e abre a suspeita no ciclo seguinte.
+- Instância marcada como não conectada que recebe mensagens só volta a `connected` quando o heartbeat (ou um evento de
+  conexão) tiver resposta. Enquanto isso, envio manual, `webhook-receiver` e avisos administrativos, que escolhem por
+  status, não a usam. As respostas do atendimento não filtram por esse status.
 
 ## Posse da intenção
 
@@ -73,8 +79,8 @@ UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum
 
 | Nome | Padrão | |
 |---|---|---|
-| `META_CHIP_GUARD_ENABLED` | `false` | só `true` liga |
-| `META_CHIP_GUARD_DRY_RUN` | `true` | só `false` permite escrita |
+| `META_CHIP_GUARD_ENABLED` | `false` | só `true` liga, e só com `DRY_RUN` declarado |
+| `META_CHIP_GUARD_DRY_RUN` | sem padrão | obrigatório: `true` simula, `false` escreve; ausente ou inválido deixa o guard parado (log `misconfigured`) |
 | `META_CHIP_GUARD_NOTIFY_IN_DRY_RUN` | `false` | só `true` envia avisos em simulação |
 | `META_CHIP_GUARD_CONFIRMATIONS` | `4` | mínimo 4 |
 | `META_CHIP_GUARD_MASS_DISCONNECT_THRESHOLD` / `_WINDOW_MINUTES` | `4` / `10` | só alerta |
@@ -87,7 +93,9 @@ UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum
    1 usuário do sistema + 1 admin).
 2. App do mesmo Business, com acesso à Marketing API, instalado nesse usuário.
 3. Atribuir **apenas** as contas 1486618722098425, 1021757793955471 e 27923170223983356, com gerenciamento de campanhas.
-4. Gerar o token com `ads_management` (a documentação diz que, para contas próprias, o acesso padrão a `ads_read` e
+4. **Na simulação, gerar token só com `ads_read`** e atribuir as contas apenas com permissão de visualização: a
+   simulação só lê (campanhas, conjuntos, status). Confira no cadastro que o token realmente não consegue editar. Para o
+   modo real, gerar outro token com `ads_management` (a documentação diz que, para contas próprias, o acesso padrão a `ads_read` e
    `ads_management` basta; `business_management` não é exigido por nenhum trecho lido).
 5. Validade: a documentação recomenda token de 60 dias (renovar antes de vencer, senão se perde) e também descreve o
    token sem expiração, se o negócio permitir. Para esta proteção, sem expiração evita ficar desprotegido por
@@ -134,7 +142,16 @@ VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
 ```
 
 4. `INSERT INTO meta_guard_settings (organization_id, activated_at) VALUES ('<org>', now());` (`writes_enabled` fica false)
-5. `META_CHIP_GUARD_ENABLED=true`, com `DRY_RUN` ausente.
+5. Definir **primeiro** `META_CHIP_GUARD_DRY_RUN=true` (explícito) e depois `META_CHIP_GUARD_ENABLED=true`.
+
+Conferir antes de considerar a simulação no ar (qualquer item diferente: `ENABLED=false`):
+
+- resposta de `meta-chip-guard`: `enabled: true, dry_run: true, writes: 0`; sem log `misconfigured`;
+- `SELECT organization_id, writes_enabled, real_activated_at FROM meta_guard_settings;` → `false` e nulo;
+- `SELECT count(*) FROM meta_guard_actions WHERE write_sent OR NOT dry_run;` → 0.
+
+Camadas que impedem `PAUSED` na simulação: o executor não executa ação simulada; o cliente Meta recusa escrever; o banco
+recusa autorizar (`dry_run`, `kill_switch`); o token só lê.
 
 ## Antes do modo real
 
@@ -142,7 +159,7 @@ VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
 - Conferir o estado bruto das quedas: `SELECT connection_id, streak, confirmed_at, last_result FROM meta_guard_streaks;`
 - Revisar o plano: `SELECT object_type, object_name, ad_code, created_at FROM meta_guard_actions WHERE dry_run;`
 - Revisar o passivo retido: `SELECT * FROM meta_guard_intents WHERE status IN ('held','blocked');`
-- Definir `activated_at = now()` no momento da virada, `writes_enabled = true` e então `DRY_RUN=false`.
+- Definir `activated_at = now()` no momento da virada, `writes_enabled = true`, trocar o token por um com `ads_management` e então `DRY_RUN=false`.
   O banco grava `real_activated_at` na primeira vez que `writes_enabled` vira true: quem não foi visto conectado depois
   disso fica retido, sem pausa em lote. Religar a chave depois não muda essa marca.
 - Sempre que religar depois de um período desligado, atualizar `activated_at = now()` antes.
