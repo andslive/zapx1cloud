@@ -93,7 +93,7 @@ export class MemStore implements GuardStore {
     if (cur) Object.assign(cur, { lease_owner: null, lease_until: null });
     return Promise.resolve();
   }
-  authorizeWrite(i: Intent, ttl: number, minEvidence: Date) {
+  authorizeWrite(i: Intent, actionId: string, ttl: number, minEvidence: Date) {
     const cur = this.owned(i);
     if (!cur || !this.alive(cur)) return Promise.resolve("lease_lost");
     if (cur.dry_run) return Promise.resolve("dry_run");
@@ -103,7 +103,13 @@ export class MemStore implements GuardStore {
     if (!st || st.down_id !== cur.episode_id) return Promise.resolve("reconnected");
     if (!st.confirmed_at || st.stale) return Promise.resolve("reconfirming");
     if (Date.parse(st.updated_at) < minEvidence.getTime()) return Promise.resolve("evidence_stale");
+    if (this.instances.find((x) => x.id === cur.connection_id)?.last_real_whatsapp_state === "CONNECTED") {
+      return Promise.resolve("instance_reports_connected");
+    }
     cur.lease_until = new Date(this.clock() + ttl).toISOString();
+    const action = this.actions.find((a) => a.id === actionId && a.intent_id === cur.id && ["planned", "retry", "unconfirmed"].includes(a.result));
+    if (!action) return Promise.resolve("action_closed");
+    Object.assign(action, { write_sent: true, fence: cur.fence });
     return Promise.resolve("ok");
   }
   updateIntent(i: Intent, p: Partial<Intent>, n?: Notification | null) {
@@ -129,8 +135,15 @@ export class MemStore implements GuardStore {
     const i = this.intents.find((x) => x.id === intentId);
     if (!i || i.fence !== fence || !this.alive(i)) throw new LeaseLostError();
   }
+  private episodeOpen(intentId: string) {
+    const i = this.intents.find((x) => x.id === intentId)!;
+    if (!["pending", "enforcing"].includes(i.status) || this.streaks.get(i.connection_id)?.down_id !== i.episode_id) {
+      throw new LeaseLostError();
+    }
+  }
   async createAction(a: Parameters<GuardStore["createAction"]>[0]) {
     this.fenced(a.intent_id, a.fence);
+    this.episodeOpen(a.intent_id);
     const cur = this.actions.find((x) => x.idempotency_key === a.idempotency_key) ??
       this.actions.find((x) => x.intent_id === a.intent_id && x.object_id === a.object_id && ["planned", "retry", "unconfirmed"].includes(x.result));
     if (cur) return this.copy(cur);
@@ -141,6 +154,7 @@ export class MemStore implements GuardStore {
   async updateAction(id: string, p: Parameters<GuardStore["updateAction"]>[1]) {
     const cur = this.actions.find((x) => x.id === id)!;
     this.fenced(cur.intent_id, p.fence);
+    if (p.write_sent && !cur.write_sent) this.episodeOpen(cur.intent_id);
     Object.assign(cur, p);
     return this.copy(cur);
   }
@@ -176,7 +190,7 @@ export class FakeMeta {
 
   client(allowWrites: boolean, beforeRequest?: () => Promise<void>): MetaClient {
     const guard = async (op: string, id: string) => {
-      await beforeRequest?.();
+      if (op !== "pause") await beforeRequest?.(); // como o cliente real: nada antes do POST
       await this.onCall?.(op, id);
       if (this.failAll) throw this.failAll;
       this.reads++;

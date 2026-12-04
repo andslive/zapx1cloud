@@ -11,6 +11,8 @@ import { type Action, type AdAccount, type CampaignLink, type GuardStore, type I
 
 /** posse curta, renovada antes de cada chamada externa (cada uma tem timeout de 15 s) */
 export const LEASE_MS = 60_000;
+/** autorização que demorar mais que isto não é usada: o POST (timeout de 15 s) precisa caber folgado na posse */
+export const SEND_MARGIN_MS = 5_000;
 const MIN = 60_000;
 const BUCKET = 30 * MIN;
 const OPEN_RESULTS = ["planned", "retry", "unconfirmed"];
@@ -78,6 +80,8 @@ interface Ctx {
   /** outro executor assumiu: não grava mais nada desta intenção */
   lost: boolean;
   renewedAt: number;
+  /** todas as intenções que esta execução detém */
+  held: Ctx[];
   /** há algo que deveria estar pausado e não está comprovadamente */
   unprotected: boolean;
   outOfBudget: boolean;
@@ -247,22 +251,27 @@ async function execute(ctx: Ctx, action: Action): Promise<void> {
       });
       return;
     }
-    const alreadySent = action.write_sent;
-    await save(ctx, action.id, { write_sent: true }); // registro antes do POST
-    if (!await stillDown(ctx)) {
-      await save(ctx, action.id, { write_sent: alreadySent });
-      return;
-    }
-    // autorização atômica no banco (posse, chave de emergência, queda atual); nada entre ela e o POST
-    const auth = await deps.store.authorizeWrite(intent, LEASE_MS, new Date(deps.now().getTime() - deps.config.maxEvidenceAgeMs));
+    if (!await stillDown(ctx)) return;
+    await keepAlive(deps, ctx.held); // as outras posses ANTES: depois da autorização não há mais nada até o POST
+    if (ctx.lost) return;
+    // autorização atômica no banco (posse, chave de emergência, queda atual, cadastro), que já registra o envio
+    const asked = deps.now().getTime();
+    const auth = await deps.store.authorizeWrite(intent, action.id, LEASE_MS, new Date(asked - deps.config.maxEvidenceAgeMs));
     if (auth === "lease_lost") return lose(ctx);
     if (auth !== "ok") {
       ctx.halted = true;
       ctx.summary.skipped.push({ intent: intent.id, reason: auth });
-      await save(ctx, action.id, { write_sent: alreadySent });
       return;
     }
-    ctx.renewedAt = deps.now().getTime();
+    if (deps.now().getTime() - asked > SEND_MARGIN_MS) {
+      ctx.unprotected = true;
+      ctx.summary.skipped.push({ intent: intent.id, reason: "authorization_slow" });
+      await save(ctx, action.id, { write_sent: action.write_sent }); // certamente não saiu; tenta na próxima
+      return;
+    }
+    ctx.renewedAt = asked;
+    const index = ctx.actions.findIndex((a) => a.id === action.id);
+    if (index >= 0) ctx.actions[index] = { ...ctx.actions[index], write_sent: true };
     sent = true;
     ctx.summary.writes++;
     await account.client.pause(action.object_id);
@@ -468,7 +477,7 @@ export async function runExecutor(deps: ExecutorDeps): Promise<RunSummary> {
         if (!claimed) continue;
         const ctx: Ctx = {
           deps, intent: claimed, accounts, summary, startedAt, halted: false, unprotected: false, outOfBudget: false,
-          lost: false, renewedAt: deps.now().getTime(),
+          lost: false, renewedAt: deps.now().getTime(), held,
           connectionName: instances.find((i) => i.id === intent.connection_id)?.name ?? intent.connection_id,
           actions: [],
         };
@@ -515,8 +524,9 @@ export async function runExecutor(deps: ExecutorDeps): Promise<RunSummary> {
       for (const ctx of ctxs) await guard(ctx, () => finalize(ctx));
     } finally {
       // devolve as posses; se isto falhar (ou a execução morrer antes), vencem sozinhas em LEASE_MS
+      // inclusive as "perdidas": a devolução só vale para o próprio dono e fence, e um episódio encerrado não deve
+      // segurar a posse que o aviso de reconexão precisa
       for (const ctx of held) {
-        if (ctx.lost) continue;
         await store.releaseLease(ctx.intent).catch((e) => deps.log("operational_error", { intent: ctx.intent.id, error: (e as Error)?.message }));
       }
     }

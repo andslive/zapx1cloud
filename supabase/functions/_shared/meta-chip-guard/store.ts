@@ -103,9 +103,10 @@ export function createSupabaseGuardStore(db: any): GuardStore {
     async releaseLease(i) {
       check("release_lease", await db.rpc("meta_guard_release_lease", { p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence }));
     },
-    async authorizeWrite(i, ttlMs, minEvidence) {
+    async authorizeWrite(i, actionId, ttlMs, minEvidence) {
       return String(check("authorize_write", await db.rpc("meta_guard_authorize_write", {
         p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence, p_ttl_ms: ttlMs, p_min_evidence: minEvidence.toISOString(),
+        p_action_id: actionId,
       })));
     },
     async updateIntent(i, patch, notification) {

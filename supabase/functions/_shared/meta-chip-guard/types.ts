@@ -142,8 +142,11 @@ export interface GuardStore {
   /** false = a posse mudou de mãos. */
   renewLease(i: Intent, ttlMs: number): Promise<boolean>;
   releaseLease(i: Intent): Promise<void>;
-  /** Última checagem antes de um POST, numa transação: posse, status, chave de emergência e queda atual. */
-  authorizeWrite(i: Intent, ttlMs: number, minEvidence: Date): Promise<string>;
+  /**
+   * Última operação antes de um POST, numa transação: posse, status, chave de emergência, queda atual e cadastro.
+   * "ok" já registra a ação como enviada (write_sent).
+   */
+  authorizeWrite(i: Intent, actionId: string, ttlMs: number, minEvidence: Date): Promise<string>;
   /**
    * Única escrita do executor na intenção: exige posse vigente e a versão lida. O aviso entra na mesma transação.
    * null = recusada.

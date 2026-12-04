@@ -54,7 +54,12 @@ function world(campaigns: FakeCampaign[], env: Record<string, string> = {}) {
   /** passa o tempo com o chip ainda caído e roda o executor */
   const cycle = async (id: string, ms = MIN) => { await beat([[id, "disconnected"]], ms); const r = await run(); return r; };
   const status = (id: string) => meta.find(id)!.status;
-  return { store, meta, config, chip, beat, down, run, cycle, status, tick: (ms: number) => { now += ms; }, now: () => now };
+  const observe = async (c: string, detail: string) => {
+    now += 61_000;
+    await recordGuardObservations({ store, config, now: () => new Date(now), log, newId: () => `down-${++seq}` },
+      [{ organization_id: ORG, connection_id: c, kind: "inconclusive", detail, at: new Date(now) }]);
+  };
+  return { store, meta, config, chip, beat, down, run, cycle, status, tick: (ms: number) => { now += ms; }, observe, now: () => now };
 }
 
 Deno.test("config: desligado e em simulação por padrão; nunca menos de 4 confirmações", () => {
@@ -513,14 +518,12 @@ Deno.test("POST sem resposta seguido de reconexão fica como resultado desconhec
   assert(w.store.notifications.find((n) => n.kind === "reconnected")!.message.includes("SEM confirmação"));
 });
 
-Deno.test("chave desligada durante o registro prévio ao POST impede o envio", async () => {
+Deno.test("chave desligada na última leitura antes do envio impede o POST", async () => {
   const w = world([camp(1, "CHIP81-a", { adsets: [] })]);
   await w.chip("c81", "81");
   await w.down("c81", 4);
-  const update = w.store.updateAction.bind(w.store);
-  w.store.updateAction = async (id, patch) => {
-    if (patch.write_sent) await Promise.resolve(Object.assign(w.store.settings.get(ORG)!, { writes_enabled: false }));
-    return update(id, patch);
+  w.meta.onCall = (op) => {
+    if (op === "get") w.store.settings.get(ORG)!.writes_enabled = false;
   };
   await w.run();
   assertEquals([w.meta.writes.length, w.store.actions[0].write_sent], [0, false]);
@@ -719,9 +722,9 @@ Deno.test("chave de emergência ligada entre a revalidação e o envio: a autori
   await w.chip("c81", "81");
   await w.down("c81", 4);
   const authorize = w.store.authorizeWrite.bind(w.store);
-  w.store.authorizeWrite = (i, ttl, min) => {
+  w.store.authorizeWrite = (i, action, ttl, min) => {
     w.store.settings.get(ORG)!.writes_enabled = false;
-    return authorize(i, ttl, min);
+    return authorize(i, action, ttl, min);
   };
   const r = await w.run();
   assertEquals([w.meta.writes.length, w.store.actions[0].write_sent], [0, false]);
@@ -738,5 +741,34 @@ Deno.test("cliente Meta: o único corpo de escrita possível é status=PAUSED", 
   await client.pause("900001");
   await client.listCampaigns("1486618722098425");
   assertEquals(bodies.filter(Boolean), ["status=PAUSED"]);
-  assertEquals(renewed, 2);
+  assertEquals(renewed, 1); // só a leitura: nada roda entre a autorização e o POST
+});
+
+Deno.test("autorização lenta ou posse que muda antes do envio: nenhum POST sai", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const authorize = w.store.authorizeWrite.bind(w.store);
+  let slow = true;
+  w.store.authorizeWrite = async (...args) => {
+    const r = await authorize(...args);
+    if (slow) {
+      slow = false;
+      w.tick(70_000); // banco lento: a posse vence depois da autorização
+      w.store.settings.get(ORG)!.writes_enabled = false; // e a chave é desligada
+    }
+    return r;
+  };
+  await w.run();
+  assertEquals(w.meta.writes, []);
+});
+
+Deno.test("401 num chip antes conectado avisa uma vez por dia e nunca pausa", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  for (let i = 0; i < 6; i++) await w.beat([["c81", "inconclusive"]]);
+  assertEquals(w.store.notifications.filter((n) => n.kind === "monitoring_unavailable").length, 0);
+  for (let i = 0; i < 6; i++) await w.observe("c81", "http_401");
+  assertEquals(w.store.notifications.filter((n) => n.kind === "monitoring_unavailable").length, 1);
+  assertEquals([w.store.intents.length, w.meta.writes.length], [0, 0]);
 });

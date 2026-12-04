@@ -85,6 +85,16 @@ async function recordForOrg(deps: RecordDeps, settings: Settings, observations: 
       continue;
     }
 
+    // credencial recusada não é queda, mas o chip deixou de ser monitorado: avisa uma vez por dia
+    if (obs.kind === "inconclusive" && obs.detail.startsWith("http_401") && streak.armed_at && !streak.confirmed_at) {
+      instances ??= await store.listInstances(orgId);
+      const name = instances.find((i) => i.id === obs.connection_id)?.name ?? obs.connection_id;
+      await notify({
+        kind: "monitoring_unavailable", dedupe_key: `auth:${obs.connection_id}:${now.toISOString().slice(0, 10)}`,
+        message: `⚠️ *Monitoramento indisponível: ${name}*\nA UazAPI recusou a credencial (401). Isso não conta como queda e as campanhas deste chip não serão pausadas. Confira a instância.`,
+      });
+    }
+
     if (!streak.confirmed_at || streak.stale || !streak.down_id) continue;
     const existing = mine.find((i) => i.episode_id === streak.down_id && i.dry_run === config.dryRun);
     if (existing && existing.status !== "blocked") continue;

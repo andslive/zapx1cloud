@@ -252,13 +252,17 @@ RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
    WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence
 $$;
 
--- Última autorização antes de um POST, numa transação só: posse, intenção, chave de emergência e queda atual.
--- Depois do retorno ainda existe a janela da própria chamada HTTP; um POST só pede PAUSED.
+-- Última operação antes de um POST, numa transação só: posse, intenção, chave de emergência, queda atual e cadastro; se
+-- tudo vale, a própria autorização registra o envio (write_sent). Depois do retorno só existe a chamada HTTP, que não se
+-- recolhe. Ordem de travas em todo o guard: contagem -> intenção.
+
 CREATE FUNCTION public.meta_guard_authorize_write(
-  p_intent_id uuid, p_owner text, p_fence bigint, p_ttl_ms integer, p_min_evidence timestamptz)
+  p_intent_id uuid, p_owner text, p_fence bigint, p_ttl_ms integer, p_min_evidence timestamptz, p_action_id uuid)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE i public.meta_guard_intents; s public.meta_guard_streaks; w boolean;
+DECLARE i public.meta_guard_intents; s public.meta_guard_streaks; w boolean; real_state text;
 BEGIN
+  SELECT * INTO s FROM public.meta_guard_streaks WHERE connection_id =
+    (SELECT connection_id FROM public.meta_guard_intents WHERE id = p_intent_id) FOR SHARE;
   SELECT * INTO i FROM public.meta_guard_intents WHERE id = p_intent_id FOR UPDATE;
   IF NOT FOUND OR i.lease_owner IS DISTINCT FROM p_owner OR i.fence <> p_fence
      OR i.lease_until IS NULL OR i.lease_until <= clock_timestamp() THEN RETURN 'lease_lost'; END IF;
@@ -266,12 +270,17 @@ BEGIN
   IF i.status NOT IN ('pending', 'enforcing') THEN RETURN 'intent_closed'; END IF;
   SELECT writes_enabled INTO w FROM public.meta_guard_settings WHERE organization_id = i.organization_id;
   IF w IS NOT TRUE THEN RETURN 'kill_switch'; END IF;
-  SELECT * INTO s FROM public.meta_guard_streaks WHERE connection_id = i.connection_id;
-  IF NOT FOUND OR s.down_id IS DISTINCT FROM i.episode_id THEN RETURN 'reconnected'; END IF;
+  IF s.down_id IS DISTINCT FROM i.episode_id THEN RETURN 'reconnected'; END IF;
   IF s.confirmed_at IS NULL OR s.stale THEN RETURN 'reconfirming'; END IF;
   IF s.updated_at < p_min_evidence THEN RETURN 'evidence_stale'; END IF;
+  -- FOR SHARE espera uma gravação em andamento do cadastro e lê o valor novo
+  SELECT e.last_real_whatsapp_state INTO real_state FROM public.evolution_instances e WHERE e.id = i.connection_id FOR SHARE;
+  IF real_state = 'CONNECTED' THEN RETURN 'instance_reports_connected'; END IF;
   UPDATE public.meta_guard_intents SET lease_until = clock_timestamp() + make_interval(secs => p_ttl_ms / 1000.0)
    WHERE id = p_intent_id;
+  UPDATE public.meta_guard_actions SET write_sent = true, fence = i.fence
+   WHERE id = p_action_id AND intent_id = p_intent_id AND result IN ('planned', 'retry', 'unconfirmed');
+  IF NOT FOUND THEN RETURN 'action_closed'; END IF;
   RETURN 'ok';
 END $$;
 
@@ -323,15 +332,24 @@ BEGIN
   RETURN CASE WHEN acted THEN 'recovered' ELSE 'cancelled' END;
 END $$;
 
--- Fencing: toda gravação de ação exige a posse ATUAL e VIGENTE da intenção. O executor que perdeu a vez não altera nada.
+-- Fencing: toda gravação de ação exige a posse ATUAL e VIGENTE da intenção. Ação NOVA (ou envio novo) exige ainda o
+-- episódio aberto. Resultado tardio de algo já enviado continua registrável: não reabre nem envia nada.
 CREATE FUNCTION public.meta_guard_check_fence()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE f bigint; u timestamptz;
+DECLARE f bigint; u timestamptz; st text; conn uuid; ep uuid; down uuid; new_work boolean;
 BEGIN
+  IF TG_OP = 'INSERT' THEN new_work := true; ELSE new_work := NEW.write_sent AND NOT OLD.write_sent; END IF;
+  IF new_work THEN
+    SELECT connection_id, episode_id INTO conn, ep FROM public.meta_guard_intents WHERE id = NEW.intent_id;
+    SELECT down_id INTO down FROM public.meta_guard_streaks WHERE connection_id = conn FOR SHARE;
+  END IF;
   -- a trava de linha impede que outro assuma entre esta conferência e a gravação
-  SELECT fence, lease_until INTO f, u FROM public.meta_guard_intents WHERE id = NEW.intent_id FOR SHARE;
+  SELECT fence, lease_until, status INTO f, u, st FROM public.meta_guard_intents WHERE id = NEW.intent_id FOR SHARE;
   IF f IS DISTINCT FROM NEW.fence OR u IS NULL OR u <= clock_timestamp() THEN
     RAISE EXCEPTION 'meta_guard_lease_lost' USING ERRCODE = 'P0MG1';
+  END IF;
+  IF new_work AND (down IS DISTINCT FROM ep OR st NOT IN ('pending', 'enforcing')) THEN
+    RAISE EXCEPTION 'meta_guard_episode_closed' USING ERRCODE = 'P0MG1';
   END IF;
   RETURN NEW;
 END $$;
@@ -368,7 +386,7 @@ BEGIN
     'set_meta_guard_token(uuid, text, text)', 'get_meta_guard_token(uuid, text)', 'meta_guard_approve_intent(uuid, text)',
     'save_meta_guard_streaks(jsonb)', 'touch_meta_guard_heartbeat(uuid, timestamptz)', 'meta_guard_open_intent(jsonb)',
     'meta_guard_claim_intent(uuid, text, integer, timestamptz)', 'meta_guard_renew_lease(uuid, text, bigint, integer)',
-    'meta_guard_release_lease(uuid, text, bigint)', 'meta_guard_authorize_write(uuid, text, bigint, integer, timestamptz)',
+    'meta_guard_release_lease(uuid, text, bigint)', 'meta_guard_authorize_write(uuid, text, bigint, integer, timestamptz, uuid)',
     'meta_guard_check_fence()', 'meta_guard_mark_real_activation()',
     'meta_guard_update_intent_leased(uuid, text, bigint, integer, jsonb, jsonb)',
     'meta_guard_close_on_reconnect(uuid, timestamptz)'
