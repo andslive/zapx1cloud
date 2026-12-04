@@ -46,6 +46,8 @@ const script = new Map<string, { mode: Mode; delay: number }[]>();
 const stats = { db: 0, firstPostAt: 0 };
 /** falhas injetadas no banco: sem a migration de ordem; gravação da instância falhando */
 const broken = { noClock: false, instanceWrite: false };
+/** resposta de /instance/list (botão sincronizar) e de /instance/connect */
+const list = { items: [] as Record<string, unknown>[], delay: 0, connectQr: false };
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** pendurado até o prazo de quem chamou (sem prazo, o teste trava: é o que se quer provar) */
 const hang = (signal?: AbortSignal | null) =>
@@ -125,6 +127,15 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
   }
   if (url.host === "sb.local") return Response.json({ success: true });
   if (url.host === "uaz.local") {
+    if (url.pathname === "/instance/list") {
+      const reply = [...list.items];
+      if (list.delay) await pause(list.delay);
+      return Response.json(reply);
+    }
+    if (url.pathname === "/instance/connect" && list.connectQr) {
+      if (list.delay) await pause(list.delay);
+      return Response.json({ qrcode: "q".repeat(40) });
+    }
     if (url.pathname !== "/instance/status") {
       if (lag.webhook < 0) return await hang(init.signal);
       return Response.json({});
@@ -150,6 +161,8 @@ const quiet = { log: console.log, error: console.error, warn: console.warn };
 console.log = console.error = console.warn = () => {};
 await import("../../supabase/functions/uazapi-heartbeat/index.ts");
 await import("../../supabase/functions/meta-chip-guard/index.ts");
+await import("../../supabase/functions/whatsapp-proxy/index.ts"); // handlers[2]
+const webhook = await import("../../supabase/functions/uazapi-webhook/index.ts");
 
 // ---------- cenário ----------
 const ORG = "00000000-0000-0000-0000-0000000000a1";
@@ -170,6 +183,7 @@ async function setup(chips: number[], opts: { dryRun?: boolean; writes?: boolean
     ('${ORG}','a','5511999990000',true), ('${ORG2}','b','5511999990001',true)`);
   uaz.clear(); script.clear(); Object.assign(lag, { uaz: 0, meta: 0, db: 0, webhook: 0 }); meta.loseResponse.clear(); meta.campaigns = []; meta.adsets = []; meta.posts = []; meta.fail.clear(); meta.down = false; meta.onPost = null;
   sentMessages.length = 0; guardResponses = []; broken.noClock = broken.instanceWrite = false;
+  Object.assign(list, { items: [], delay: 0, connectQr: false });
   const instance = (id: number, name: string, org = ORG) =>
     sql(`insert into public.evolution_instances (id, organization_id, name, instance_id, instance_token, provider, status, last_real_whatsapp_state, phone_number)
       values ('${uuid(id)}','${org}','${name}','i${id}','tok${id}','uazapi','connected','CONNECTED','55${id}')`);
@@ -538,19 +552,27 @@ it("posse no banco: só o dono atual renova e grava; dono antigo é recusado", a
   const second = (await claim("c")).body;
   assertEquals(second.fence, first.fence + 1);
   assertEquals((await renew(first)).body, false);
-  const authorize = (who: any) => rpc("meta_guard_authorize_write", {
+  const authorize = (who: any, action = "00000000-0000-0000-0000-000000000000") => rpc("meta_guard_authorize_write", {
     p_intent_id: i.id, p_owner: who.lease_owner, p_fence: who.fence, p_ttl_ms: 60000, p_min_evidence: "2000-01-01T00:00:00Z",
+    p_action_id: action,
   });
   assertEquals((await authorize(first)).body, "lease_lost");
   assertEquals((await authorize(second)).body, "kill_switch");
   await sql("update public.meta_guard_settings set writes_enabled=true");
-  assertEquals((await authorize(second)).body, "ok");
+  assertEquals((await authorize(second)).body, "action_closed");
   const insert = (fence: number) => sql(`insert into public.meta_guard_actions (intent_id, organization_id, connection_id, ad_code, episode_id,
     ad_account_id, campaign_id, object_type, object_id, object_name, kind, status_before, result, idempotency_key, association_source, run_id, dry_run, fence)
     select id, organization_id, connection_id, ad_code, episode_id, '${ACC}', '90000081', 'campaign', '90000081', 'x', 'pause', 'ACTIVE', 'planned',
     gen_random_uuid()::text, 'name', 'r', false, ${fence} from public.meta_guard_intents`);
   await assert_rejects(() => insert(first.fence), "meta_guard_lease_lost");
   await insert(second.fence);
+  const action = await sql("select id from public.meta_guard_actions");
+  // o cadastro dizendo CONNECTED barra o envio mesmo que a contagem ainda não saiba
+  await sql(`update public.evolution_instances set last_real_whatsapp_state='CONNECTED' where id='${uuid(81)}'`);
+  assertEquals((await authorize(second, action)).body, "instance_reports_connected");
+  await sql(`update public.evolution_instances set last_real_whatsapp_state='DISCONNECTED' where id='${uuid(81)}'`);
+  assertEquals((await authorize(second, action)).body, "ok");
+  assertEquals(await sql("select write_sent from public.meta_guard_actions"), "t");
   await assert_rejects(() => insert(second.fence), "meta_guard_actions_one_open");
   await assert_rejects(() => sql(`update public.meta_guard_actions set result='paused', fence=${first.fence}`), "meta_guard_lease_lost");
 });
@@ -891,6 +913,212 @@ it("A: gravações por mensagem (webhook e envio) não invalidam a consulta em a
   await older;
   await Promise.all(background.splice(0));
   assertEquals(await instState(81), "disconnected:DISCONNECTED");
+});
+
+// ---------- Fase 2.4: caminhos de escrita ----------
+const instanceRow = async (n: number) => JSON.parse(await sql(`select to_jsonb(e) from public.evolution_instances e where id='${uuid(n)}'`));
+/** o que o webhook faz com um evento de conexão (função real do index.ts) */
+const connectionEvent = async (n: number, state: string) => {
+  await syncClock();
+  await webhook.handleAdminStatusAlert(supabaseClient("http://sb.local", SERVICE), await instanceRow(n), state);
+};
+const sync = async () => {
+  await syncClock();
+  const res = await handlers[2](new Request("http://sb.local/functions/v1/whatsapp-proxy", {
+    method: "POST", headers: { Authorization: `Bearer ${SERVICE}`, "x-internal-key": SERVICE, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "sync_instances", organization_id: ORG }),
+  }));
+  return { status: res.status, body: await res.json() };
+};
+const listItem = (n: number, status: string) => ({ id: `i${n}`, name: `chip${n}`, status, token: `tok${n}` });
+
+for (const [slow, newer, expected] of [
+  ["disconnected", "up", "connected:CONNECTED"],
+  ["connected", "down", "disconnected:DISCONNECTED"],
+] as const) {
+  it(`C: lista antiga "${slow}" do botão sincronizar não sobrescreve o heartbeat mais novo`, async () => {
+    await setup([81]);
+    await heartbeat();
+    list.items = [listItem(81, slow)];
+    list.delay = 900;
+    const older = sync();
+    await pause(300);
+    advance(2_000);
+    uaz.set("tok81", newer);
+    await post();
+    assertEquals((await older).status, 200);
+    await Promise.all(background.splice(0));
+    assertEquals(await instState(81), expected);
+  });
+}
+
+it("C: botão sincronizar sem concorrência continua atualizando o status", async () => {
+  await setup([81]);
+  await heartbeat();
+  list.items = [listItem(81, "disconnected")];
+  assertEquals((await sync()).body.ok, true);
+  assertEquals((await instanceRow(81)).status, "disconnected");
+});
+
+it("W: evento de queda atrasado, com o chip já reconectado, não sobrescreve nem abre suspeita", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql("delete from public.connection_disconnect_episodes");
+  await connectionEvent(81, "close");
+  await connectionEvent(81, "close"); // duplicado
+  assertEquals([await instState(81), await suspicions()], ["connected:CONNECTED", 0]);
+});
+
+it("W: evento de conexão atrasado, com o chip já caído, não volta a CONNECTED", async () => {
+  await setup([81]);
+  await heartbeat();
+  await beats({ 81: "down" }, 2);
+  await connectionEvent(81, "open");
+  await connectionEvent(81, "open");
+  assertEquals(await instState(81), "disconnected:DISCONNECTED");
+});
+
+it("H: ação não nasce depois do episódio encerrado; envio não é marcado depois do encerramento", async () => {
+  await setup([81], { writes: false });
+  await heartbeat();
+  await beats({ 81: "down" }, 4);
+  const store = guardStore();
+  const held = (await store.claimIntent(JSON.parse(await one(81)), "dono", 60_000, new Date(Date.now() + 5 * MIN)))!;
+  const insert = (key: string) => sql(`insert into public.meta_guard_actions (intent_id, organization_id, connection_id, ad_code, episode_id,
+    ad_account_id, campaign_id, object_type, object_id, object_name, kind, status_before, result, idempotency_key, association_source, run_id, dry_run, fence)
+    select id, organization_id, connection_id, ad_code, episode_id, '${ACC}', '${key}', 'campaign', '${key}', 'x', 'pause', 'ACTIVE', 'planned',
+    '${key}', 'name', 'r', false, ${held.fence} from public.meta_guard_intents`);
+  await insert("11111");
+  // reconexão: a contagem já mudou, a intenção ainda não foi encerrada
+  await sql(`update public.meta_guard_streaks set down_id = null, confirmed_at = null where connection_id='${uuid(81)}'`);
+  await assert_rejects(() => insert("22222"), "meta_guard");
+  await assert_rejects(() => sql("update public.meta_guard_actions set write_sent = true where object_id='11111'"), "meta_guard");
+  // resultado tardio de algo iniciado antes continua registrável
+  await sql("update public.meta_guard_actions set result='unconfirmed', error_code='timeout' where object_id='11111'");
+});
+
+const connect = async (n: number) => {
+  await syncClock();
+  return await handlers[2](new Request("http://sb.local/functions/v1/whatsapp-proxy", {
+    method: "POST", headers: { Authorization: `Bearer ${SERVICE}`, "x-internal-key": SERVICE, "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "connect_instance", id: uuid(n), organization_id: ORG }),
+  }));
+};
+
+it("W: consulta sem resposta não grava estado; evento de queda ainda levanta a suspeita", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql("delete from public.connection_disconnect_episodes");
+  uaz.set("tok81", "401");
+  await connectionEvent(81, "open");
+  assertEquals([await instState(81), await suspicions()], ["connected:CONNECTED", 0]);
+  await connectionEvent(81, "close");
+  assertEquals([await instState(81), await suspicions()], ["connected:CONNECTED", 1]);
+});
+
+it("W: queda confirmada pela consulta grava e levanta uma só suspeita", async () => {
+  await setup([81]);
+  await heartbeat();
+  await sql("delete from public.connection_disconnect_episodes");
+  uaz.set("tok81", "down");
+  await connectionEvent(81, "LoggedOut".toLowerCase());
+  await connectionEvent(81, "close");
+  assertEquals([await instState(81), await suspicions()], ["disconnected:DISCONNECTED", 1]);
+});
+
+it("W: QR atrasado não derruba conectada; QR com a instância caída continua exibido", async () => {
+  await setup([81]);
+  await heartbeat();
+  await webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), "qr-velho");
+  assertEquals([(await instanceRow(81)).status, (await instanceRow(81)).qr_code], ["connected", "qr-velho"]);
+  await beats({ 81: "down" }, 1);
+  await webhook.applyQrEvent(supabaseClient("http://sb.local", SERVICE), uuid(81), "qr-novo");
+  assertEquals((await instanceRow(81)).status, "qr_pending");
+});
+
+it("W: mensagem recebida só marca conectada no banco se a consulta confirmar; processamento segue como antes", async () => {
+  await setup([81]);
+  await heartbeat();
+  await beats({ 81: "down" }, 1);
+  await sql("update public.evolution_instances set state_observed_at = now() - interval '5 minutes'");
+  const db = supabaseClient("http://sb.local", SERVICE);
+  const held = await instanceRow(81);
+  await syncClock();
+  await webhook.autoCorrectInstance(db, held, "message", "5511999990000@s.whatsapp.net");
+  assertEquals([held.status, await instState(81)], ["connected", "disconnected:DISCONNECTED"]);
+  uaz.set("tok81", "up");
+  advance(30_000);
+  await sql("update public.evolution_instances set state_observed_at = now() - interval '5 minutes'");
+  await syncClock();
+  await webhook.autoCorrectInstance(db, await instanceRow(81), "message", "");
+  assertEquals(await instState(81), "connected:CONNECTED");
+});
+
+it("C: QR pedido antes de uma conexão mais nova não volta a instância para qr_pending", async () => {
+  await setup([81]);
+  await heartbeat();
+  await beats({ 81: "down" }, 1);
+  list.connectQr = true;
+  list.delay = 900;
+  const older = connect(81);
+  await pause(300);
+  advance(2_000);
+  uaz.set("tok81", "up");
+  await post();
+  assertEquals((await older).status, 200);
+  await Promise.all(background.splice(0));
+  assertEquals(await instState(81), "connected:CONNECTED");
+});
+
+it("C: heartbeat, webhook e botão ao mesmo tempo terminam no estado da consulta mais nova", async () => {
+  await setup([81, 82]);
+  await heartbeat();
+  list.items = [listItem(81, "connected"), listItem(82, "connected")];
+  list.delay = 600;
+  const old = sync();
+  await pause(200);
+  advance(2_000);
+  uaz.set("tok81", "down");
+  await Promise.all([post(), connectionEvent(81, "open"), connectionEvent(81, "close")]);
+  await old;
+  await Promise.all(background.splice(0));
+  assertEquals([await instState(81), await instState(82)], ["disconnected:DISCONNECTED", "connected:CONNECTED"]);
+});
+
+it("legado (sem a migration): botão e evento de conexão continuam gravando", async () => {
+  await setup([81]);
+  await heartbeat();
+  broken.noClock = true;
+  list.items = [listItem(81, "disconnected")];
+  await sync();
+  assertEquals((await instanceRow(81)).status, "disconnected");
+  uaz.set("tok81", "up");
+  await connectionEvent(81, "open");
+  assertEquals(await instState(81), "connected:CONNECTED");
+});
+
+it("H: reconexão com o POST em trânsito: o resultado tardio fica registrado, sem reabrir nem pausar mais", async () => {
+  await setup([81]);
+  await heartbeat();
+  meta.onPost = async () => {
+    meta.onPost = null;
+    uaz.set("tok81", "up");
+    advance(61_000);
+    await heartbeat();
+  };
+  await beats({ 81: "down" }, 4);
+  await beats({}, 3);
+  assertEquals(meta.posts.map((p) => p.id), ["90000081"]);
+  assertEquals(await sql("select string_agg(object_type||':'||result||':'||write_sent, ',') from public.meta_guard_actions"), "campaign:paused:true");
+  assertEquals(await sql("select status from public.meta_guard_intents"), "recovered");
+});
+
+it("401 numa instância antes conectada: um aviso de monitoramento, nenhuma pausa, estado intacto", async () => {
+  await setup([81]);
+  await heartbeat();
+  await beats({ 81: "401" }, 6);
+  assertEquals(await count("select count(*) from public.meta_guard_notifications where kind='monitoring_unavailable'"), 1);
+  assertEquals([meta.posts.length, await count("select count(*) from public.meta_guard_intents")], [0, 0]);
 });
 
 it("nenhum POST de toda a suíte pediu outra coisa que não PAUSED", async () => {

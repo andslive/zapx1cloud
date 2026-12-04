@@ -20,6 +20,7 @@ CREATE TRIGGER trigger_evolution_instances_cancel_redundant_update BEFORE UPDATE
   FOR EACH ROW EXECUTE FUNCTION public.cancel_redundant_update();
 CREATE TRIGGER update_evolution_instances_updated_at BEFORE UPDATE ON public.evolution_instances
   FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS uazapi_admin_token text, ADD COLUMN IF NOT EXISTS whatsapp_provider text;
 \i /it/migration.sql
 \i /it/ordering.sql
 -- só no teste: o relógio do banco acompanha o relógio controlado do teste

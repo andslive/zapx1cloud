@@ -21,24 +21,38 @@ autorização vinculada ao hash do commit; o veredito da última revisão indepe
 - Cada observação é datada pelo INÍCIO da consulta. O banco só aceita estado calculado sobre a versão atual
   (compare-and-set) e de consulta mais nova; o que for recusado é relido e recalculado, e não gera efeito.
 - A intenção só nasce se, com a contagem travada, aquela ainda é a queda atual.
-- O executor toma a intenção por 60 s (relógio do banco), renova antes de cada chamada à Meta e, antes de cada POST,
-  pede autorização atômica (posse, chave de emergência, queda atual). Perdeu a posse: para e não grava mais nada
-  (o banco recusa). Execução morta: outra assume em até 60 s.
-- Não há garantia de exatamente-uma-vez: um POST já em voo pode repetir `PAUSED` (idempotente). Antes de repetir, o
-  status real é lido.
+- O executor toma a intenção por 60 s (relógio do banco) e renova antes de cada LEITURA na Meta. A última operação
+  antes de um POST é a autorização atômica (posse, chave de emergência, queda atual, cadastro não CONNECTED), que na
+  mesma transação marca a ação como enviada. Autorização que demorar mais de 5 s não é usada.
+- Ação nova e envio novo exigem o episódio aberto (o banco recusa). Resultado tardio de envio já feito continua
+  registrável, sem reabrir o episódio.
+- Não há garantia de exatamente-uma-vez: um POST já em voo não é recolhível e pode repetir `PAUSED` (idempotente). Se a
+  execução morrer entre a autorização e o POST, a ação fica marcada como enviada; o próximo lê o status real e repete.
 - Heartbeat: `/instance/status`, verificação de webhook e reconexão de ghost têm prazo de 10 s. O guard começa assim
   que as respostas de status chegam, sem esperar o resto da varredura.
 
 ## Ordem do estado da instância
 
-Migration `20261204100000_instance_state_ordering.sql` (altera `evolution_instances`; vale com o guard desligado).
+Migration `20261204100000_instance_state_ordering.sql` (altera `evolution_instances`; independe do guard).
 
-- O heartbeat declara o início da consulta (relógio do banco). Se já há estado mais novo, a gravação é descartada: sem
-  alerta, presença, recuperação de ghost nem contagem no guard.
-- Webhook e proxy não mudaram: nunca são recusados e a mudança de estado vale pela hora da GRAVAÇÃO. **Evento de conexão
-  entregue com atraso ainda pode sobrescrever o estado até o heartbeat seguinte** (~60 s); o log não guarda horário do evento.
-- Resposta do heartbeat traz `state_ordering`. `false` = migration ausente, gravando sem proteção.
-- Custo: 1 gravação a mais por instância por tick, mais 1 leitura do relógio.
+Regra: o que grava estado de conexão é uma observação com horário de INÍCIO conhecido (relógio do banco). O que já tem
+estado mais novo é descartado.
+
+| Caminho | Observação | Ordenação |
+|---|---|---|
+| heartbeat | `/instance/status` | início da consulta; recusada não gera alerta, presença, ghost nem guard |
+| webhook, evento de conexão | o evento só dispara `/instance/status` (8 s) | início da consulta; inconclusivo não grava |
+| webhook, mensagem de instância não conectada | idem (5 s), no máximo a cada 20 s | idem; o processamento da mensagem não mudou |
+| webhook, QR | guarda o QR; `qr_pending` só se não estiver `connected` | hora da gravação |
+| proxy, sincronizar | `/instance/list` | início da consulta |
+| proxy, conectar | guarda o QR; `qr_pending` | início do pedido |
+| `uazapi-send`, saúde do webhook, arquivar, painel, inserts | não gravam estado de conexão | — |
+
+- A UazAPI não informa horário de emissão nem sequência no evento `connection` (documentação), por isso o texto do evento
+  não é gravado. Evento de queda sem resposta da consulta ainda abre a suspeita de alerta.
+- Sem a migration, todos gravam sem a coluna (sem proteção de ordem). O heartbeat responde `state_ordering: false`.
+- Custo: o heartbeat faz 1 gravação a mais por instância por tick; evento de conexão faz 1 consulta; sincronizar passa a
+  datar (e gravar) todas as linhas listadas.
 
 ## Posse da intenção
 
@@ -99,9 +113,17 @@ usuário e atribuir contas.
 Pré-condição: heartbeat publicado ainda igual à base `2e68d1f`. **`origin/main` não contém o heartbeat publicado: publicar
 sempre do commit aprovado desta branch.**
 
-1. Aplicar **somente**, cada uma em transação única e **antes das funções** (nunca `db push`):
-   `20261204100000_instance_state_ordering.sql` e `20261204000000_meta_chip_guard.sql`.
-2. Publicar `meta-chip-guard` e `uazapi-heartbeat`, sem variáveis. Conferir heartbeat 200 e alertas normais.
+Etapa A, estado das conexões (pode ir sozinha, guard desligado):
+
+1. Aplicar **somente** `20261204100000_instance_state_ordering.sql`, em transação única, antes das funções (nunca
+   `db push`).
+2. Publicar `uazapi-heartbeat`, depois `uazapi-webhook` (`--no-verify-jwt`, como hoje) e `whatsapp-proxy`, sem variáveis.
+   Conferir: heartbeat 200 com `state_ordering: true`, mensagem recebida processada, sincronizar funcionando.
+
+Etapa B, guard em simulação:
+
+1. Aplicar `20261204000000_meta_chip_guard.sql`, em transação única.
+2. Publicar `meta-chip-guard` (o heartbeat já publicado na etapa A fica inativo para o guard até a variável).
 3. Cadastrar contas, tokens e códigos de chip (conferidos um a um):
 
 ```sql
@@ -114,7 +136,7 @@ VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
 
 ## Antes do modo real
 
-- Corrigir e revisar as duas pendências; observar a simulação com pelo menos uma queda real.
+- Observar a simulação com pelo menos uma queda real.
 - Conferir o estado bruto das quedas: `SELECT connection_id, streak, confirmed_at, last_result FROM meta_guard_streaks;`
 - Revisar o plano: `SELECT object_type, object_name, ad_code, created_at FROM meta_guard_actions WHERE dry_run;`
 - Revisar o passivo retido: `SELECT * FROM meta_guard_intents WHERE status IN ('held','blocked');`
@@ -127,12 +149,18 @@ Aprovação do passivo (só quedas já existentes): `SELECT meta_guard_approve_i
 
 ## Rollback
 
+Guard:
+
 1. Parar escritas na hora: `UPDATE meta_guard_settings SET writes_enabled = false;` (um POST já em voo não é recolhível).
-2. `META_CHIP_GUARD_ENABLED=false`.
-3. Se necessário, republicar o heartbeat de `2e68d1f`. As tabelas e colunas podem ficar.
-4. Para desfazer a ordenação (depois do item 3):
-   `DROP TRIGGER aa_evolution_instances_state_order ON public.evolution_instances;`
+2. `META_CHIP_GUARD_ENABLED=false` (ou ausente).
+3. As tabelas podem ficar.
+
+Estado das conexões, por componente (cada função volta sozinha para o código de `2e68d1f`):
+
+1. `uazapi-webhook` (manter `--no-verify-jwt`), `whatsapp-proxy`, `uazapi-heartbeat`.
+2. Só depois, se necessário: `DROP TRIGGER aa_evolution_instances_state_order ON public.evolution_instances;`
    `DROP FUNCTION public.evolution_instance_state_order(); DROP FUNCTION public.evolution_state_clock();`
+   As colunas podem ficar. Funções novas sem a migration voltam a gravar sem a coluna.
 
 O que foi pausado não volta sozinho:
 
@@ -141,18 +169,6 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
   FROM meta_guard_actions WHERE NOT dry_run AND (result = 'paused' OR result = 'unconfirmed') ORDER BY confirmed_at DESC;
 ```
 
-## Pendências abertas (revisão independente da Fase 2.3, não corrigidas)
-
-**Não aprovado para publicação, nem em simulação.**
-
-1. (crítica, modo real) `keepAlive` roda entre `authorizeWrite` e o POST e pode renovar outras posses; se demorar, a
-   posse desta vence, `lose()` não interrompe a chamada e o POST sai sem posse (e sem reconferir chave/reconexão).
-   Proposta: renovar as demais antes de autorizar; nada entre a autorização e o POST; desistir se a autorização demorar.
-2. (alta) `whatsapp-proxy` `sync_instances` (botão sincronizar) grava `status` sem declarar o horário da consulta: uma
-   lista antiga sobrescreve estado mais novo. Proposta: declarar o início da consulta (muda e republica o proxy).
-3. (alta) Depois da reconexão o executor com posse ainda consegue INSERIR ação no histórico. Proposta: o banco só aceitar
-   ação nova com a intenção em `pending`/`enforcing`.
-
 ## Limitações conhecidas
 
 - Se a UazAPI responder "desconectado" de forma completa e coerente para todos, todos serão pausados: a API não permite
@@ -160,12 +176,14 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
 - Guard desligado por dias e religado sem atualizar `activated_at`: quedas do intervalo contam como novas e pausam.
 - Autorização e POST não são uma operação só: a chave de emergência ou a reconexão logo depois da autorização não
   recolhem aquele POST.
-- Chip que estava CONNECTED e passa a responder 401 continua exibido como conectado, sem alerta e sem pausa (já é assim
-  no heartbeat publicado).
+- QR que chega atrasado para instância não conectada ainda grava `qr_pending` pela hora da gravação.
+- Consulta da UazAPI que devolva estado velho não é detectável.
+- Listagem da Meta é limitada a 40 páginas de 200 objetos por chamada; acima disso a conta é tratada como falha (alerta).
+- Chip que passa a responder 401 continua exibido como conectado e não é pausado; com o guard ligado sai um aviso
+  "monitoramento indisponível" por dia (em simulação, só se os avisos de simulação estiverem ligados).
 - Aviso que ficar em `sending` porque a execução morreu não é reenviado (para nunca duplicar) nem sinalizado.
 - `connection_health` e `ghost_recovery_logs` são diagnóstico e não têm ordenação própria.
 - Muitos chips ao mesmo tempo são atendidos em sequência; o que passar de 60 s de execução fica para o próximo minuto.
-- Instância cujo token passe a responder 401 nunca é confirmada como caída (401 é inconclusivo).
 - Chip que oscila (um CONNECTED a cada poucas consultas) não chega a ser confirmado.
 - Campanha mantida pausada por outra pessoa: os conjuntos dela não são tocados.
 - Campanha sem código no nome, ou código sem instância confirmada, não é protegida.
