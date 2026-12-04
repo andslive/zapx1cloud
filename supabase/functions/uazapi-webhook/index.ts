@@ -5,6 +5,8 @@
  */
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { reportSuspectedDisconnect } from "../_shared/connection-alerts/store.ts";
+import { probeInstance, type StatusProbe } from "../_shared/connection-alerts/status.ts";
+import { loadStateOrder, observedNow, type StateWrite, writeInstanceState } from "../_shared/instance-state-order.ts";
 import { encodeBase64 } from "https://deno.land/std@0.207.0/encoding/base64.ts";
 import { normalizePhoneBR, phoneVariantsBR } from "../_shared/phone.ts";
 import {
@@ -733,6 +735,69 @@ async function recordSentResponse(
   } catch (_) { /* best-effort */ }
 }
 
+/** consulta recente já gravada: não repetir a cada mensagem */
+const STATE_FRESH_MS = 20_000;
+
+/**
+ * Evento de conexão da UazAPI não tem horário nem sequência e pode chegar atrasado, repetido ou fora de ordem: ele só
+ * dispara uma consulta direta. Grava-se o resultado DELA, datado pelo início da consulta. Inconclusivo não grava nada.
+ */
+async function reconcileInstanceState(
+  supabase: any,
+  instance: Record<string, any>,
+  timeoutMs: number,
+): Promise<{ probe: StatusProbe; write: StateWrite["result"] | null }> {
+  const { data: settings } = await supabase.from("platform_settings").select("uazapi_url").maybeSingle();
+  const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[uazapi-webhook] ${event}`, fields));
+  const askedAt = observedNow(order);
+  const probe = await probeInstance(settings?.uazapi_url || "https://crmx1.uazapi.com", instance.instance_token, { timeoutMs });
+  if (probe.kind === "inconclusive") return { probe, write: null };
+  const at = askedAt.toISOString();
+  const patch = probe.kind === "connected"
+    ? { status: "connected", last_real_whatsapp_state: "CONNECTED", last_real_whatsapp_ping: at, last_connected_at: at, qr_code: null }
+    : { status: "disconnected", last_real_whatsapp_state: probe.state, last_real_whatsapp_ping: at };
+  const written = await writeInstanceState(supabase, order, instance.id, askedAt, patch);
+  return { probe, write: written.result };
+}
+
+/**
+ * Mensagem recebida de uma instância não marcada como conectada: grava o telefone, consulta o estado (no máximo uma vez
+ * a cada STATE_FRESH_MS) e trata a instância como conectada SÓ em memória, para este evento.
+ */
+export async function autoCorrectInstance(
+  supabase: any,
+  instance: Record<string, any>,
+  kind: "message" | "connection",
+  phone: unknown,
+) {
+  const digits = phone ? String(phone).replace(/\D/g, "") : "";
+  if (digits && digits !== instance.phone_number) {
+    await supabase.from("evolution_instances").update({ phone_number: digits }).eq("id", instance.id);
+    instance.phone_number = digits;
+  }
+  if (kind !== "message") return;
+  const seen = Date.parse(instance.state_observed_at ?? "");
+  if (!(Date.now() - seen < STATE_FRESH_MS)) {
+    try {
+      await reconcileInstanceState(supabase, instance, 5_000);
+    } catch (err) {
+      console.error("[uazapi-webhook] state reconcile failed:", (err as Error)?.message);
+    }
+  }
+  instance.status = "connected";
+}
+
+/** QR sempre é guardado; um evento de QR atrasado não tira do ar uma instância conectada */
+export async function applyQrEvent(supabase: any, instanceId: string, qr: string) {
+  await supabase.from("evolution_instances")
+    .update({ qr_code: qr, qr_code_updated_at: new Date().toISOString() })
+    .eq("id", instanceId);
+  await supabase.from("evolution_instances")
+    .update({ status: "qr_pending" })
+    .eq("id", instanceId)
+    .or("status.is.null,status.neq.connected");
+}
+
 /**
  * Admin Notification Logic for Connection Status Changes.
  *
@@ -742,7 +807,7 @@ async function recordSentResponse(
  * plano: nunca ter dois caminhos de resolução de instância independentes
  * para o mesmo evento).
  */
-async function handleAdminStatusAlert(
+export async function handleAdminStatusAlert(
   supabase: any,
   instance: Record<string, any>,
   newState: string,
@@ -753,31 +818,19 @@ async function handleAdminStatusAlert(
     const oldStatus = instance.status;
     const orgId = instance.organization_id;
 
-    // Only proceed if status actually changed
-    if (oldStatus === newState) return;
-
-    // Update instance status in DB
-    const now = new Date().toISOString();
-    await supabase.from("evolution_instances").update({ 
-      status: newState,
-      last_real_whatsapp_ping: now,
-      last_real_whatsapp_state: newState 
-    }).eq("id", instance.id);
-
-    const criticalStatuses = ["offline", "disconnected", "error", "waiting_qr", "logged_out", "close", "restricted", "ghost", "ack_stale"];
-    const isCritical = criticalStatuses.includes(newState.toLowerCase());
-
-    // Update instance status in DB immediately to drop API Principal if needed
-    if (isCritical && newState.toLowerCase() !== "ghost") {
-       await supabase.from("evolution_instances").update({ status: "disconnected" }).eq("id", instance.id);
-    }
+    // O estado gravado vem da consulta, nunca do texto do evento
+    const { probe, write } = await reconcileInstanceState(supabase, instance, 8_000);
 
     // Mudança de status NÃO envia mais WhatsApp nem grava alerta pendente (isso gerava ruído a cada oscilação da
     // UazAPI). Uma queda explícita apenas REGISTRA a suspeita (idempotente, uma por conexão); o aviso só sai se o
     // heartbeat confirmar a desconexão por 2 consultas diretas, após 5 min (_shared/connection-alerts/episode.ts).
     const suspectStates = ["close", "disconnected", "logged_out", "offline"];
     const wasConnected = oldStatus === "connected" || oldStatus === "open";
-    if (wasConnected && suspectStates.includes(newState.toLowerCase())) {
+    // sem resposta da consulta, o evento de queda ainda levanta a suspeita (o episódio confirma por consultas próprias)
+    const dropped = probe.kind === "inconclusive"
+      ? suspectStates.includes(newState.toLowerCase())
+      : probe.kind === "disconnected" && write === "applied";
+    if (wasConnected && dropped) {
       await reportSuspectedDisconnect(supabase, {
         organization_id: orgId, connection_id: instance.id, connection_name: instance.name, source: "webhook",
       });
@@ -4037,30 +4090,17 @@ Deno.serve(async (req) => {
 
     // Safeguard: If we receive any event for this instance, and it's not marked as connected,
     // we should consider it connected if the event is a message or a successful connection.
+    // Para o processamento DESTE evento vale em memória; no banco, só o que uma consulta direta confirmar.
     if (
       instance.status !== "connected" &&
       (norm.kind === "message" ||
         (norm.kind === "connection" && norm.state === "open"))
     ) {
-      console.log(
-        `[uazapi-webhook] auto-correcting status for instance ${instance.name} to connected (event: ${norm.kind})`,
-      );
       const phone = norm.kind === "connection"
         ? norm.phone
         : (payload.owner || payload.instance_phone);
-      const updates: any = {
-        status: "connected",
-        qr_code: null,
-        last_connected_at: new Date().toISOString(),
-      };
-      if (phone) updates.phone_number = String(phone).replace(/\D/g, "");
-
-      await supabase.from("evolution_instances").update(updates).eq(
-        "id",
-        instance.id,
-      );
-      instance.status = "connected";
-      if (phone) instance.phone_number = updates.phone_number;
+      // evento de conexão: a consulta é feita logo abaixo, em handleAdminStatusAlert
+      await autoCorrectInstance(supabase, instance, norm.kind, phone);
     }
 
     // ---- MESSAGE DELETE (Sync from WhatsApp) ----
@@ -4088,16 +4128,7 @@ Deno.serve(async (req) => {
 
     // ---- QR CODE ----
     if (norm.kind === "qrcode") {
-      if (norm.qr) {
-        await supabase
-          .from("evolution_instances")
-          .update({
-            qr_code: norm.qr,
-            qr_code_updated_at: new Date().toISOString(),
-            status: "qr_pending",
-          })
-          .eq("id", instance.id);
-      }
+      if (norm.qr) await applyQrEvent(supabase, instance.id, norm.qr);
       return new Response(JSON.stringify({ ok: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

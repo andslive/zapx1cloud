@@ -6,6 +6,7 @@ import {
   superAdminAuthorizationFailureResponseBody,
 } from "./connection-authorization.ts";
 import { performArchiveInstance } from "./archive-instance.ts";
+import { loadStateOrder, observedNow, writeInstanceState } from "../_shared/instance-state-order.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -332,11 +333,15 @@ Deno.serve(async (req) => {
       }
       const instance = auth.instance;
 
+      const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[whatsapp-proxy] ${event}`, fields));
+      const askedAt = observedNow(order);
       const res = await waFetch(config, "/instance/connect", { method: "POST", body: JSON.stringify({ browser: "auto" }) }, instance.instance_token);
       if (res.ok) {
         const qrcode = extractQr(res.body);
         if (qrcode) {
-          await supabase.from("evolution_instances").update({ qr_code: qrcode, status: "qr_pending" }).eq("id", id);
+          await supabase.from("evolution_instances").update({ qr_code: qrcode }).eq("id", id);
+          // se houve estado mais novo depois do pedido, o status não é trocado (o QR continua exibido)
+          await writeInstanceState(supabase, order, String(id), askedAt, { status: "qr_pending" });
           return new Response(JSON.stringify({ ok: true, qr_code: qrcode }), { headers: corsHeaders });
         }
       }
@@ -460,6 +465,9 @@ Deno.serve(async (req) => {
         body: { action: "sync", organization_id: orgId, source }
       }).catch(err => console.error("[whatsapp-proxy] sync trigger error:", err));
 
+      // a lista vale pelo instante em que foi pedida: estado observado depois disso não é sobrescrito
+      const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[whatsapp-proxy] ${event}`, fields));
+      const askedAt = observedNow(order).toISOString();
       const res = await waFetch(config, "/instance/list", { method: "GET" }, undefined, true);
       if (res.ok && Array.isArray(res.body)) {
         for (const item of res.body) {
@@ -469,7 +477,8 @@ Deno.serve(async (req) => {
             // `sync_instances` (nenhuma sincronização automática/manual
             // pode reativar o campo `status` de uma conexão retirada da
             // operação).
-            await supabase.from("evolution_instances").update({ status: parsed.status })
+            await supabase.from("evolution_instances")
+              .update(order.enabled ? { status: parsed.status, pending_observed_at: askedAt } : { status: parsed.status })
               .eq("instance_id", parsed.uuid)
               .eq("organization_id", orgId)
               .is("archived_at", null);

@@ -1,6 +1,6 @@
 /**
- * Ordem temporal do estado das instâncias (migration 20261204100000). Cada gravação do heartbeat declara o horário da
- * observação; o banco descarta a gravação inteira se já houver estado mais novo.
+ * Ordem temporal do estado das instâncias (migration 20261204100000). Quem grava o resultado de uma consulta (heartbeat,
+ * webhook, proxy) declara o horário em que ela começou; o banco descarta a gravação inteira se já houver estado mais novo.
  */
 export interface StateOrder {
   /** false = migration ainda não aplicada: grava como antes, sem proteção de ordem */
@@ -36,7 +36,7 @@ export async function writeInstanceState(
   const payload = order.enabled ? { ...patch, pending_observed_at: observedAt.toISOString() } : patch;
   const { data, error } = await db.from("evolution_instances").update(payload).eq("id", id).select("*");
   if (error) {
-    console.error("[uazapi-heartbeat] instance state write failed:", error.code ?? error.message);
+    console.error("[instance-state] write failed:", error.code ?? error.message);
     return { result: "error" };
   }
   return data?.length ? { result: "applied", row: data[0] } : { result: "stale" };
