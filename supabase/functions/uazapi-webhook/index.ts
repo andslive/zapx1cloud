@@ -735,9 +735,6 @@ async function recordSentResponse(
   } catch (_) { /* best-effort */ }
 }
 
-/** consulta recente já gravada: não repetir a cada mensagem */
-const STATE_FRESH_MS = 20_000;
-
 /**
  * Evento de conexão da UazAPI não tem horário nem sequência e pode chegar atrasado, repetido ou fora de ordem: ele só
  * dispara uma consulta direta. Grava-se o resultado DELA, datado pelo início da consulta. Inconclusivo não grava nada.
@@ -776,8 +773,9 @@ async function reconcileInstanceState(
 }
 
 /**
- * Mensagem recebida de uma instância não marcada como conectada: grava o telefone, consulta o estado (no máximo uma vez
- * a cada STATE_FRESH_MS) e trata a instância como conectada SÓ em memória, para este evento.
+ * Mensagem recebida de uma instância não marcada como conectada: grava o telefone e trata a instância como conectada SÓ
+ * em memória, para este evento. Nenhuma consulta de status aqui (a mensagem pode ser antiga e não pode esperar): o
+ * heartbeat consulta todas as instâncias a cada minuto e grava o estado.
  */
 export async function autoCorrectInstance(
   supabase: any,
@@ -790,16 +788,56 @@ export async function autoCorrectInstance(
     await supabase.from("evolution_instances").update({ phone_number: digits }).eq("id", instance.id);
     instance.phone_number = digits;
   }
-  if (kind !== "message") return;
-  const seen = Date.parse(instance.state_observed_at ?? "");
-  if (!(Date.now() - seen < STATE_FRESH_MS)) {
-    try {
-      await reconcileInstanceState(supabase, instance, 5_000);
-    } catch (err) {
-      console.error("[uazapi-webhook] state reconcile failed:", (err as Error)?.message);
-    }
+  if (kind === "message") instance.status = "connected";
+}
+
+/** eventos que, sem resposta da consulta, ainda levantam a suspeita de queda */
+const SUSPECT_STATES = ["close", "disconnected", "logged_out", "offline"];
+const MAX_STATE_CHECKS = 5;
+const STATE_CHECK_ROUNDS = 3;
+/** entrada mais velha que isto é considerada morta (gravação pendurada) e não segura eventos novos */
+const STATE_CHECK_STALE_MS = 30_000;
+type StateCheck = { startedAt: number; next: { instance: Record<string, any>; state: string } | null };
+const stateChecks = new Map<string, StateCheck>();
+
+/**
+ * Trabalho de fundo de um evento de conexão. Por instância, uma consulta em voo (neste isolate): eventos que chegam
+ * durante ela pedem só mais uma rodada no fim. Não persiste nada: se for interrompido, o heartbeat grava o estado e
+ * abre a suspeita no minuto seguinte.
+ */
+export async function scheduleConnectionCheck(
+  supabase: any,
+  instance: Record<string, any>,
+  newState: string,
+): Promise<void> {
+  const current = stateChecks.get(instance.id);
+  if (current && Date.now() - current.startedAt < STATE_CHECK_STALE_MS) {
+    // um evento de queda pendente não é substituído por um que não é de queda
+    if (!current.next || SUSPECT_STATES.includes(newState.toLowerCase())) current.next = { instance, state: newState };
+    return;
   }
-  instance.status = "connected";
+  if (!current && stateChecks.size >= MAX_STATE_CHECKS) {
+    console.warn("[uazapi-webhook] state check skipped: concurrency limit");
+    const wasConnected = instance.status === "connected" || instance.status === "open";
+    if (wasConnected && SUSPECT_STATES.includes(newState.toLowerCase())) {
+      await reportSuspectedDisconnect(supabase, {
+        organization_id: instance.organization_id, connection_id: instance.id, connection_name: instance.name, source: "webhook",
+      }).catch((err) => console.error("[admin-alert] Error handling status change:", err));
+    }
+    return;
+  }
+  const entry: StateCheck = { startedAt: Date.now(), next: { instance, state: newState } };
+  stateChecks.set(instance.id, entry);
+  try {
+    for (let round = 0; entry.next && round < STATE_CHECK_ROUNDS; round++) {
+      const job = entry.next;
+      entry.next = null;
+      entry.startedAt = Date.now();
+      await handleAdminStatusAlert(supabase, job.instance, job.state);
+    }
+  } finally {
+    if (stateChecks.get(instance.id) === entry) stateChecks.delete(instance.id);
+  }
 }
 
 /** QR sempre é guardado; um evento de QR atrasado não tira do ar uma instância conectada */
@@ -839,11 +877,10 @@ export async function handleAdminStatusAlert(
     // Mudança de status NÃO envia mais WhatsApp nem grava alerta pendente (isso gerava ruído a cada oscilação da
     // UazAPI). Uma queda explícita apenas REGISTRA a suspeita (idempotente, uma por conexão); o aviso só sai se o
     // heartbeat confirmar a desconexão por 2 consultas diretas, após 5 min (_shared/connection-alerts/episode.ts).
-    const suspectStates = ["close", "disconnected", "logged_out", "offline"];
     const wasConnected = oldStatus === "connected" || oldStatus === "open";
     // sem resposta da consulta, o evento de queda ainda levanta a suspeita (o episódio confirma por consultas próprias)
     const dropped = kind === "inconclusive"
-      ? suspectStates.includes(newState.toLowerCase())
+      ? SUSPECT_STATES.includes(newState.toLowerCase())
       : kind === "disconnected" && write === "applied";
     if (wasConnected && dropped) {
       await reportSuspectedDisconnect(supabase, {
@@ -2885,8 +2922,7 @@ export function evaluateResumeFunnelInternalAuth(
 // padrão já usado em uazapi-send/index.ts) — permite importar as funções
 // exportadas (resolveInstanceForEvent, redactSecrets, etc.) em testes
 // unitários sem abrir uma porta de rede real no processo de teste.
-if (import.meta.main) {
-Deno.serve(async (req) => {
+export async function handleWebhookRequest(req: Request) {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -4105,7 +4141,7 @@ Deno.serve(async (req) => {
 
     // Safeguard: If we receive any event for this instance, and it's not marked as connected,
     // we should consider it connected if the event is a message or a successful connection.
-    // Para o processamento DESTE evento vale em memória; no banco, só o que uma consulta direta confirmar.
+    // Para o processamento DESTE evento vale em memória; o estado no banco vem de consulta direta, nunca daqui.
     if (
       instance.status !== "connected" &&
       (norm.kind === "message" ||
@@ -4114,7 +4150,7 @@ Deno.serve(async (req) => {
       const phone = norm.kind === "connection"
         ? norm.phone
         : (payload.owner || payload.instance_phone);
-      // evento de conexão: a consulta é feita logo abaixo, em handleAdminStatusAlert
+      // evento de conexão: a consulta é agendada logo abaixo, sem segurar a resposta
       await autoCorrectInstance(supabase, instance, norm.kind, phone);
     }
 
@@ -4135,7 +4171,11 @@ Deno.serve(async (req) => {
     }
 
     if (norm.kind === "connection") {
-      await handleAdminStatusAlert(supabase, instance, norm.state);
+      // a resposta ao provedor não espera a consulta de status
+      const check = scheduleConnectionCheck(supabase, instance, norm.state);
+      const runtime = (globalThis as any).EdgeRuntime;
+      if (runtime?.waitUntil) runtime.waitUntil(check);
+      else await check;
       return new Response(JSON.stringify({ ok: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
@@ -12311,8 +12351,9 @@ FORMATO JSON:
     });
   }
 
-});
 }
+
+if (import.meta.main) Deno.serve(handleWebhookRequest);
 
 
 /** Helper: Sincroniza variáveis capturadas no fluxo (name, phone, email, etc.) para o lead vinculado. */
