@@ -23,6 +23,7 @@ Deno.serve(async (req) => {
   if (!serviceKey || req.headers.get("Authorization") !== `Bearer ${serviceKey}`) return json({ error: "forbidden" }, 403);
 
   const config = loadGuardConfig((name) => Deno.env.get(name));
+  if (config.misconfigured) log("misconfigured", { reason: "dry_run_not_declared" });
   if (!config.enabled) return json({ ok: true, enabled: false });
 
   try {

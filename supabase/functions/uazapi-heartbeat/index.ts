@@ -880,6 +880,7 @@ Deno.serve(async (req) => {
 
     // Pausa automática de anúncios (desligada por padrão): só na varredura completa.
     const guardConfig = loadGuardConfig((name) => Deno.env.get(name));
+    if (guardConfig.misconfigured) alertLog("meta_guard_misconfigured", { reason: "dry_run_not_declared" });
     const observations: Observation[] | null = guardConfig.enabled && source !== "manual_sync" && !payload.organization_id
       ? []
       : null;

@@ -69,6 +69,16 @@ Deno.test("config: desligado e em simulação por padrão; nunca menos de 4 conf
   assertEquals(loadGuardConfig((k) => ({ META_CHIP_GUARD_DRY_RUN: "False" })[k]).dryRun, true);
 });
 
+Deno.test("config: simulação e modo real só com DRY_RUN declarado; ausente ou inválido deixa parado", () => {
+  const load = (dry?: string) => {
+    const c = loadGuardConfig((k) => ({ META_CHIP_GUARD_ENABLED: "true", META_CHIP_GUARD_DRY_RUN: dry })[k]);
+    return [c.enabled, c.dryRun, c.misconfigured];
+  };
+  assertEquals(load("true"), [true, true, false]);
+  assertEquals(load("false"), [true, false, false]);
+  for (const bad of [undefined, "", "TRUE", "False", "0", "sim"]) assertEquals(load(bad), [false, true, true], String(bad));
+});
+
 Deno.test("nomes: CHIP8, CHIP81, CHIP810, CHIP1 e CHIP11 não se confundem", () => {
   const code = (n: string) => campaignCodes(n).codes;
   assertEquals(code("CHIP81-TAG10-Conversão — Cópia"), ["81"]);
