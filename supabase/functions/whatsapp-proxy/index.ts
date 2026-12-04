@@ -6,7 +6,7 @@ import {
   superAdminAuthorizationFailureResponseBody,
 } from "./connection-authorization.ts";
 import { performArchiveInstance } from "./archive-instance.ts";
-import { loadStateOrder, observedNow, writeInstanceState } from "../_shared/instance-state-order.ts";
+import { loadStateOrder, observedNow, writeOrderedState } from "../_shared/instance-state-order.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -341,7 +341,7 @@ Deno.serve(async (req) => {
         if (qrcode) {
           await supabase.from("evolution_instances").update({ qr_code: qrcode }).eq("id", id);
           // se houve estado mais novo depois do pedido, o status não é trocado (o QR continua exibido)
-          await writeInstanceState(supabase, order, String(id), askedAt, { status: "qr_pending" });
+          await writeOrderedState(supabase, order, String(id), askedAt, { status: "qr_pending" });
           return new Response(JSON.stringify({ ok: true, qr_code: qrcode }), { headers: corsHeaders });
         }
       }
@@ -469,7 +469,8 @@ Deno.serve(async (req) => {
       const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[whatsapp-proxy] ${event}`, fields));
       const askedAt = observedNow(order).toISOString();
       const res = await waFetch(config, "/instance/list", { method: "GET" }, undefined, true);
-      if (res.ok && Array.isArray(res.body)) {
+      // sem ordenação a lista não grava estado: a sincronização do heartbeat chamada acima é quem atualiza
+      if (res.ok && Array.isArray(res.body) && order.mode === "ready") {
         for (const item of res.body) {
           const parsed = parseInstanceFromList(item, 'uazapi');
           if (parsed.uuid) {
@@ -478,7 +479,7 @@ Deno.serve(async (req) => {
             // pode reativar o campo `status` de uma conexão retirada da
             // operação).
             await supabase.from("evolution_instances")
-              .update(order.enabled ? { status: parsed.status, pending_observed_at: askedAt } : { status: parsed.status })
+              .update({ status: parsed.status, pending_observed_at: askedAt })
               .eq("instance_id", parsed.uuid)
               .eq("organization_id", orgId)
               .is("archived_at", null);

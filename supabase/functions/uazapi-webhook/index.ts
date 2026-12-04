@@ -6,7 +6,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { reportSuspectedDisconnect } from "../_shared/connection-alerts/store.ts";
 import { observationFromStatus, type ObservationKind } from "../_shared/meta-chip-guard/streak.ts";
-import { loadStateOrder, observedNow, type StateWrite, writeInstanceState } from "../_shared/instance-state-order.ts";
+import { loadStateOrder, observedNow, type StateWrite, writeOrderedState } from "../_shared/instance-state-order.ts";
 import { encodeBase64 } from "https://deno.land/std@0.207.0/encoding/base64.ts";
 import { normalizePhoneBR, phoneVariantsBR } from "../_shared/phone.ts";
 import {
@@ -744,7 +744,9 @@ async function reconcileInstanceState(
   instance: Record<string, any>,
   timeoutMs: number,
 ): Promise<{ kind: ObservationKind; write: StateWrite["result"] | null }> {
-  const { data: settings } = await supabase.from("platform_settings").select("uazapi_url").maybeSingle();
+  const { data: settings, error: settingsError } = await supabase.from("platform_settings").select("uazapi_url").maybeSingle();
+  // sem saber o endereço configurado, o token não é enviado ao endereço padrão
+  if (settingsError) return { kind: "inconclusive", write: null };
   const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[uazapi-webhook] ${event}`, fields));
   const askedAt = observedNow(order);
   // mesma regra de coerência do heartbeat: resposta contraditória ou incompleta é inconclusiva
@@ -768,7 +770,7 @@ async function reconcileInstanceState(
   const patch = kind === "connected"
     ? { status: "connected", last_real_whatsapp_state: "CONNECTED", last_real_whatsapp_ping: at, last_connected_at: at, qr_code: null }
     : { status: "disconnected", last_real_whatsapp_state: "DISCONNECTED", last_real_whatsapp_ping: at };
-  const written = await writeInstanceState(supabase, order, instance.id, askedAt, patch);
+  const written = await writeOrderedState(supabase, order, instance.id, askedAt, patch);
   return { kind, write: written.result };
 }
 
@@ -785,25 +787,64 @@ export async function autoCorrectInstance(
 ) {
   const digits = phone ? String(phone).replace(/\D/g, "") : "";
   if (digits && digits !== instance.phone_number) {
-    await supabase.from("evolution_instances").update({ phone_number: digits }).eq("id", instance.id);
+    // o evento usa a memória; a gravação não segura a resposta (o heartbeat também grava o telefone)
     instance.phone_number = digits;
+    await inBackground(savePhone(backgroundClient(supabase), instance.id, digits));
   }
   if (kind === "message") instance.status = "connected";
+}
+
+async function savePhone(supabase: any, instanceId: string, digits: string) {
+  const { error } = await supabase.from("evolution_instances").update({ phone_number: digits }).eq("id", instanceId);
+  if (error) console.warn("[uazapi-webhook] phone update failed:", error.code ?? error.message);
+}
+
+/** Termina depois da resposta (`EdgeRuntime.waitUntil`); sem esse recurso, aguarda. */
+async function inBackground(work: Promise<unknown>) {
+  const runtime = (globalThis as any).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(work);
+  else await work;
+}
+
+/** prazo de cada chamada ao banco do trabalho de fundo: nada fica pendurado segurando a instância */
+const BACKGROUND_DB_TIMEOUT_MS = 5_000;
+let boundedDb: any = null;
+function backgroundClient(fallback: any): any {
+  const url = Deno.env.get("SUPABASE_URL");
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !key) return fallback;
+  // `abort()` sem motivo gera AbortError, que o postgrest-js não repete (com TimeoutError a leitura seria refeita)
+  boundedDb ??= createClient(url, key, {
+    global: {
+      fetch: async (input: Request | URL | string, init: RequestInit = {}) => {
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(), BACKGROUND_DB_TIMEOUT_MS);
+        try {
+          const res = await fetch(input, { ...init, signal: deadline.signal });
+          // lê o corpo dentro do prazo; depois disto o cronômetro não alcança mais nada
+          const body = await res.arrayBuffer();
+          return new Response([204, 205, 304].includes(res.status) ? null : body, res);
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    },
+  });
+  return boundedDb;
 }
 
 /** eventos que, sem resposta da consulta, ainda levantam a suspeita de queda */
 const SUSPECT_STATES = ["close", "disconnected", "logged_out", "offline"];
 const MAX_STATE_CHECKS = 5;
 const STATE_CHECK_ROUNDS = 3;
-/** entrada mais velha que isto é considerada morta (gravação pendurada) e não segura eventos novos */
-const STATE_CHECK_STALE_MS = 30_000;
-type StateCheck = { startedAt: number; next: { instance: Record<string, any>; state: string } | null };
+type StateCheck = { next: { instance: Record<string, any>; state: string } | null };
 const stateChecks = new Map<string, StateCheck>();
 
 /**
  * Trabalho de fundo de um evento de conexão. Por instância, uma consulta em voo (neste isolate): eventos que chegam
  * durante ela pedem só mais uma rodada no fim. Não persiste nada: se for interrompido, o heartbeat grava o estado e
- * abre a suspeita no minuto seguinte.
+ * abre a suspeita no minuto seguinte. A entrada só é liberada por quem a criou: com o client de prazo curto todo
+ * trabalho termina; se algo ainda assim não terminar, a vaga fica ocupada (nunca há segunda consulta nem passa do teto).
  */
 export async function scheduleConnectionCheck(
   supabase: any,
@@ -811,12 +852,12 @@ export async function scheduleConnectionCheck(
   newState: string,
 ): Promise<void> {
   const current = stateChecks.get(instance.id);
-  if (current && Date.now() - current.startedAt < STATE_CHECK_STALE_MS) {
+  if (current) {
     // um evento de queda pendente não é substituído por um que não é de queda
     if (!current.next || SUSPECT_STATES.includes(newState.toLowerCase())) current.next = { instance, state: newState };
     return;
   }
-  if (!current && stateChecks.size >= MAX_STATE_CHECKS) {
+  if (stateChecks.size >= MAX_STATE_CHECKS) {
     console.warn("[uazapi-webhook] state check skipped: concurrency limit");
     const wasConnected = instance.status === "connected" || instance.status === "open";
     if (wasConnected && SUSPECT_STATES.includes(newState.toLowerCase())) {
@@ -826,17 +867,16 @@ export async function scheduleConnectionCheck(
     }
     return;
   }
-  const entry: StateCheck = { startedAt: Date.now(), next: { instance, state: newState } };
+  const entry: StateCheck = { next: { instance, state: newState } };
   stateChecks.set(instance.id, entry);
   try {
     for (let round = 0; entry.next && round < STATE_CHECK_ROUNDS; round++) {
       const job = entry.next;
       entry.next = null;
-      entry.startedAt = Date.now();
       await handleAdminStatusAlert(supabase, job.instance, job.state);
     }
   } finally {
-    if (stateChecks.get(instance.id) === entry) stateChecks.delete(instance.id);
+    stateChecks.delete(instance.id);
   }
 }
 
@@ -845,6 +885,8 @@ export async function applyQrEvent(supabase: any, instanceId: string, qr: string
   await supabase.from("evolution_instances")
     .update({ qr_code: qr, qr_code_updated_at: new Date().toISOString() })
     .eq("id", instanceId);
+  const order = await loadStateOrder(supabase, (event, fields) => console.warn(`[uazapi-webhook] ${event}`, fields));
+  if (order.mode !== "ready") return;
   await supabase.from("evolution_instances")
     .update({ status: "qr_pending" })
     .eq("id", instanceId)
@@ -881,7 +923,8 @@ export async function handleAdminStatusAlert(
     // sem resposta da consulta, o evento de queda ainda levanta a suspeita (o episódio confirma por consultas próprias)
     const dropped = kind === "inconclusive"
       ? SUSPECT_STATES.includes(newState.toLowerCase())
-      : kind === "disconnected" && write === "applied";
+      // `skipped`: sem ordenação o estado não é gravado, mas a queda confirmada pela consulta continua suspeita
+      : kind === "disconnected" && (write === "applied" || write === "skipped");
     if (wasConnected && dropped) {
       await reportSuspectedDisconnect(supabase, {
         organization_id: orgId, connection_id: instance.id, connection_name: instance.name, source: "webhook",
@@ -4172,10 +4215,7 @@ export async function handleWebhookRequest(req: Request) {
 
     if (norm.kind === "connection") {
       // a resposta ao provedor não espera a consulta de status
-      const check = scheduleConnectionCheck(supabase, instance, norm.state);
-      const runtime = (globalThis as any).EdgeRuntime;
-      if (runtime?.waitUntil) runtime.waitUntil(check);
-      else await check;
+      await inBackground(scheduleConnectionCheck(backgroundClient(supabase), instance, norm.state));
       return new Response(JSON.stringify({ ok: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

@@ -455,7 +455,7 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     }
 }
 
-async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null, statusAnswered: () => void = () => {}, order: StateOrder = { enabled: false, offsetMs: 0 }) {
+async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null, statusAnswered: () => void = () => {}, order: StateOrder = { mode: "absent", offsetMs: 0 }) {
 
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
@@ -538,7 +538,7 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         // Reserva a ordem desta observação ANTES de qualquer efeito. Se já há estado mais novo, ela não grava, não
         // suspeita, não reconcilia presença e não entra no guard. Daqui em diante vale o estado atual do banco, não o
         // lido no começo da varredura.
-        if (order.enabled) {
+        if (order.mode !== "absent") {
             const reserved = await writeInstanceState(supabase, order, inst.id, askedAt, {});
             if (reserved.result !== "applied") {
                 alertLog("observation_not_applied", { connection_id: inst.id, connection: inst.name, result: reserved.result });
@@ -894,7 +894,7 @@ Deno.serve(async (req) => {
 
     const { data: instances } = await query;
     let guardRecorded: Promise<void> | null = null;
-    let order: StateOrder = { enabled: false, offsetMs: 0 };
+    let order: StateOrder = { mode: "absent", offsetMs: 0 };
 
     if (instances && instances.length > 0) {
         console.log(`[uazapi-heartbeat] processing ${instances.length} instances for sync...`);
@@ -916,8 +916,8 @@ Deno.serve(async (req) => {
             return processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations, done, order).finally(done);
         });
         // sem a migration de ordenação uma resposta velha poderia valer como nova: o guard fica parado
-        if (observations && !order.enabled) alertLog("meta_guard_requires_state_ordering", {});
-        if (observations && order.enabled) guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
+        if (observations && order.mode !== "ready") alertLog("meta_guard_requires_state_ordering", {});
+        if (observations && order.mode === "ready") guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
         await Promise.all(sweep);
     }
     await guardRecorded;
@@ -929,7 +929,7 @@ Deno.serve(async (req) => {
     await processAckRetries(supabase, platformSettings);
 
     // `disconnect_episodes.ok=false` (+ error_code) expõe, na própria resposta do cron, que o alerta confirmado está inoperante
-    return new Response(JSON.stringify({ ok: true, disconnect_episodes: episodesResult, state_ordering: order.enabled }), {
+    return new Response(JSON.stringify({ ok: true, disconnect_episodes: episodesResult, state_ordering: order.mode === "ready" }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {

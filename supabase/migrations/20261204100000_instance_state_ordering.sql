@@ -10,10 +10,16 @@ ALTER TABLE public.evolution_instances
   ADD COLUMN state_observed_at timestamptz,
   ADD COLUMN pending_observed_at timestamptz;  -- só de passagem: sempre gravada como NULL
 
--- relógio único para ordenar observações. Executável por todos: o gatilho roda com o papel de quem grava
--- (inclusive o painel, que edita instâncias como "authenticated").
+-- Relógio único para ordenar observações E sinal de que a ordenação está de pé: devolve NULL se o gatilho abaixo
+-- não existir ou não disparar em sessão normal. Quem grava estado consulta isto antes e, com NULL, não grava.
 CREATE FUNCTION public.evolution_state_clock()
-RETURNS timestamptz LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$ SELECT clock_timestamp() $$;
+RETURNS timestamptz LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
+  SELECT clock_timestamp() WHERE EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+     WHERE t.tgrelid = 'public.evolution_instances'::regclass
+       AND t.tgname = 'aa_evolution_instances_state_order'
+       AND t.tgenabled IN ('O', 'A'))
+$$;
 
 CREATE FUNCTION public.evolution_instance_state_order()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$

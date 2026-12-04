@@ -267,6 +267,8 @@ BEGIN
   IF NOT FOUND OR i.lease_owner IS DISTINCT FROM p_owner OR i.fence <> p_fence
      OR i.lease_until IS NULL OR i.lease_until <= clock_timestamp() THEN RETURN 'lease_lost'; END IF;
   IF i.dry_run THEN RETURN 'dry_run'; END IF;
+  -- sem a ordenação do estado (migration 20261204100000) nada é escrito na Meta; sem a função, o erro aborta tudo
+  IF public.evolution_state_clock() IS NULL THEN RETURN 'ordering_unavailable'; END IF;
   IF i.status NOT IN ('pending', 'enforcing') THEN RETURN 'intent_closed'; END IF;
   SELECT writes_enabled INTO w FROM public.meta_guard_settings WHERE organization_id = i.organization_id;
   IF w IS NOT TRUE THEN RETURN 'kill_switch'; END IF;
