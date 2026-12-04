@@ -2,7 +2,7 @@
 import type { ChipCode, InstanceRef } from "./match.ts";
 import { MetaError, type MetaClient, type MetaObject } from "./meta-client.ts";
 import type { Streak } from "./streak.ts";
-import type { Action, AdAccount, CampaignLink, GuardStore, Intent, Notification, Settings } from "./types.ts";
+import { type Action, type AdAccount, type CampaignLink, type GuardStore, type Intent, LeaseLostError, type Notification, type Settings } from "./types.ts";
 
 export class MemStore implements GuardStore {
   settings = new Map<string, Settings>();
@@ -16,20 +16,29 @@ export class MemStore implements GuardStore {
   actions: Action[] = [];
   notifications: Notification[] = [];
   seq = 0;
+  /** relógio das posses (no banco real é o do próprio banco) */
+  clock: () => number = () => Date.now();
   private copy = <T>(v: T): T => (v == null ? v : structuredClone(v));
   private id = (p: string) => `${p}-${++this.seq}`;
 
   getSettings(o: string) { return Promise.resolve(this.copy(this.settings.get(o) ?? null)); }
   listOrganizations() { return Promise.resolve([...this.settings.keys()]); }
-  patchSettings(o: string, p: Partial<Settings>) { this.settings.set(o, { ...this.settings.get(o)!, ...p }); return Promise.resolve(); }
+  touchHeartbeat(o: string, at: Date) {
+    const s = this.settings.get(o)!;
+    if (!s.last_heartbeat_at || Date.parse(s.last_heartbeat_at) < at.getTime()) s.last_heartbeat_at = at.toISOString();
+    return Promise.resolve();
+  }
   getStreak(c: string) { return Promise.resolve(this.copy(this.streaks.get(c) ?? null)); }
   listStreaks(o: string) { return Promise.resolve(this.copy([...this.streaks.values()].filter((s) => s.organization_id === o))); }
   saveStreaks(rows: Streak[]) {
+    const saved: string[] = [];
     for (const s of rows) {
       const cur = this.streaks.get(s.connection_id);
-      if (!cur || cur.updated_at <= s.updated_at) this.streaks.set(s.connection_id, this.copy(s));
+      if (cur && !(cur.version === s.version - 1 && cur.updated_at < s.updated_at)) continue;
+      this.streaks.set(s.connection_id, this.copy(s));
+      saved.push(s.connection_id);
     }
-    return Promise.resolve();
+    return Promise.resolve(saved);
   }
   listInstances(o: string) { return Promise.resolve(this.copy(this.instances.filter((i) => i.organization_id === o))); }
   listChipCodes(o: string) { return Promise.resolve(this.copy(this.codes.filter((i) => i.organization_id === o))); }
@@ -41,18 +50,60 @@ export class MemStore implements GuardStore {
   }
   listLinks(_o: string) { return Promise.resolve(this.copy(this.links)); }
   saveLink(_o: string, l: CampaignLink) { if (!this.links.some((x) => x.campaign_id === l.campaign_id)) this.links.push(this.copy(l)); return Promise.resolve(); }
-  createIntent(i: Parameters<GuardStore["createIntent"]>[0]) {
+  openIntent(i: Parameters<GuardStore["openIntent"]>[0]): Promise<Intent | null> {
+    const st = this.streaks.get(i.connection_id);
+    if (!st || st.down_id !== i.episode_id || !st.confirmed_at || st.stale) return Promise.resolve(null);
     const cur = this.intents.find((x) => x.episode_id === i.episode_id && x.dry_run === i.dry_run);
-    if (cur) return Promise.resolve({ created: false, intent: this.copy(cur) });
-    const intent: Intent = { ...i, id: this.id("intent"), version: 0, attempts: 0, approved_at: null, created_at: new Date(this.seq).toISOString() };
+    if (cur) {
+      if (cur.status !== "blocked" || i.status === "blocked") return Promise.resolve(null);
+      Object.assign(cur, i, { version: cur.version + 1 });
+      return Promise.resolve(this.copy(cur));
+    }
+    const intent: Intent = {
+      ...i, id: this.id("intent"), version: 0, attempts: 0, approved_at: null, created_at: new Date(this.seq).toISOString(),
+      lease_owner: null, lease_until: null, fence: 0,
+    };
     this.intents.push(intent);
-    return Promise.resolve({ created: true, intent: this.copy(intent) });
+    return Promise.resolve(this.copy(intent));
   }
   listOpenIntents(o: string) {
     return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && ["pending", "enforcing", "held", "blocked"].includes(i.status))));
   }
   listIntentsByStatus(o: string, s: Intent["status"][]) { return Promise.resolve(this.copy(this.intents.filter((i) => i.organization_id === o && s.includes(i.status)))); }
-  claimIntent(i: Intent, now: Date, lease: number) { return this.updateIntent(i, { next_attempt_at: new Date(now.getTime() + lease).toISOString() }); }
+  private owned(i: Intent) {
+    return this.intents.find((x) => x.id === i.id && x.lease_owner === i.lease_owner && x.fence === i.fence);
+  }
+  claimIntent(i: Intent, owner: string, ttl: number, due: Date) {
+    const cur = this.intents.find((x) => x.id === i.id);
+    if (!cur || !["pending", "enforcing", "recovered"].includes(cur.status)) return Promise.resolve(null);
+    if (cur.lease_until && Date.parse(cur.lease_until) > this.clock()) return Promise.resolve(null);
+    if (!cur.next_attempt_at || Date.parse(cur.next_attempt_at) > due.getTime()) return Promise.resolve(null);
+    Object.assign(cur, { lease_owner: owner, lease_until: new Date(this.clock() + ttl).toISOString(), fence: cur.fence + 1 });
+    return Promise.resolve(this.copy(cur));
+  }
+  renewLease(i: Intent, ttl: number) {
+    const cur = this.owned(i);
+    if (cur) cur.lease_until = new Date(this.clock() + ttl).toISOString();
+    return Promise.resolve(!!cur);
+  }
+  releaseLease(i: Intent) {
+    const cur = this.owned(i);
+    if (cur) Object.assign(cur, { lease_owner: null, lease_until: null });
+    return Promise.resolve();
+  }
+  authorizeWrite(i: Intent, ttl: number, minEvidence: Date) {
+    const cur = this.owned(i);
+    if (!cur) return Promise.resolve("lease_lost");
+    if (cur.dry_run) return Promise.resolve("dry_run");
+    if (!["pending", "enforcing"].includes(cur.status)) return Promise.resolve("intent_closed");
+    if (!this.settings.get(cur.organization_id)?.writes_enabled) return Promise.resolve("kill_switch");
+    const st = this.streaks.get(cur.connection_id);
+    if (!st || st.down_id !== cur.episode_id) return Promise.resolve("reconnected");
+    if (!st.confirmed_at || st.stale) return Promise.resolve("reconfirming");
+    if (Date.parse(st.updated_at) < minEvidence.getTime()) return Promise.resolve("evidence_stale");
+    cur.lease_until = new Date(this.clock() + ttl).toISOString();
+    return Promise.resolve("ok");
+  }
   updateIntent(i: Intent, p: Partial<Intent>) {
     const cur = this.intents.find((x) => x.id === i.id);
     if (!cur || cur.version !== i.version) return Promise.resolve(null);
@@ -60,17 +111,23 @@ export class MemStore implements GuardStore {
     return Promise.resolve(this.copy(cur));
   }
   listActions(id: string) { return Promise.resolve(this.copy(this.actions.filter((a) => a.intent_id === id))); }
-  createAction(a: Parameters<GuardStore["createAction"]>[0]) {
-    const cur = this.actions.find((x) => x.idempotency_key === a.idempotency_key);
-    if (cur) return Promise.resolve(this.copy(cur));
+  private fenced(intentId: string, fence: number) {
+    if (this.intents.find((x) => x.id === intentId)?.fence !== fence) throw new LeaseLostError();
+  }
+  async createAction(a: Parameters<GuardStore["createAction"]>[0]) {
+    this.fenced(a.intent_id, a.fence);
+    const cur = this.actions.find((x) => x.idempotency_key === a.idempotency_key) ??
+      this.actions.find((x) => x.intent_id === a.intent_id && x.object_id === a.object_id && ["planned", "retry", "unconfirmed"].includes(x.result));
+    if (cur) return this.copy(cur);
     const action = { ...a, id: this.id("action") };
     this.actions.push(action);
-    return Promise.resolve(this.copy(action));
+    return this.copy(action);
   }
-  updateAction(id: string, p: Partial<Action>) {
+  async updateAction(id: string, p: Parameters<GuardStore["updateAction"]>[1]) {
     const cur = this.actions.find((x) => x.id === id)!;
+    this.fenced(cur.intent_id, p.fence);
     Object.assign(cur, p);
-    return Promise.resolve(this.copy(cur));
+    return this.copy(cur);
   }
   enqueueNotification(n: Notification) {
     if (this.notifications.some((x) => x.dedupe_key === n.dedupe_key)) return Promise.resolve(false);
@@ -87,6 +144,10 @@ export class FakeMeta {
   /** objeto -> erros a lançar nas próximas tentativas de pausa */
   failPause = new Map<string, MetaError[]>();
   failAll: MetaError | null = null;
+  /** pausa processada pela Meta, mas a resposta se perde */
+  loseResponse = new Set<string>();
+  /** roda antes de cada chamada (simula demora, concorrência ou interrupção) */
+  onCall: ((op: string, id: string) => void | Promise<void>) | null = null;
   failAdSets: MetaError | null = null;
   constructor(public campaigns: FakeCampaign[]) {}
 
@@ -98,29 +159,35 @@ export class FakeMeta {
     }
   }
 
-  client(allowWrites: boolean): MetaClient {
-    const guard = () => { if (this.failAll) throw this.failAll; this.reads++; };
+  client(allowWrites: boolean, beforeRequest?: () => Promise<void>): MetaClient {
+    const guard = async (op: string, id: string) => {
+      await beforeRequest?.();
+      await this.onCall?.(op, id);
+      if (this.failAll) throw this.failAll;
+      this.reads++;
+    };
     return {
       listCampaigns: async (acc) => {
-        guard();
+        await guard("campaigns", acc);
         return this.campaigns.filter((c) => c.account === acc && c.status === "ACTIVE").map((c): MetaObject => ({ id: c.id, name: c.name, status: c.status }));
       },
       listAdSets: async (id) => {
-        guard();
+        await guard("adsets", id);
         if (this.failAdSets) throw this.failAdSets;
         return this.campaigns.find((c) => c.id === id)!.adsets.map((s) => ({ ...s, campaign_id: id }));
       },
       getObjects: async (ids) => {
-        guard();
+        await guard("get", ids.join(","));
         return Object.fromEntries(ids.map((id) => [id, { id, status: this.find(id)!.status }]));
       },
       pause: async (id) => {
         if (!allowWrites) throw new MetaError("other", "writes_disabled_dry_run");
-        guard();
+        await guard("pause", id);
         const queued = this.failPause.get(id)?.shift();
         if (queued) throw queued;
         this.writes.push(id);
         this.find(id)!.status = "PAUSED";
+        if (this.loseResponse.delete(id)) throw new MetaError("transient", "timeout");
       },
     };
   }

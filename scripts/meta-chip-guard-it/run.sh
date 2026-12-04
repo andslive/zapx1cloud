@@ -18,4 +18,4 @@ docker run -d --rm --name "$REST" --network "$NET" -p 127.0.0.1:54399:3000 \
   -e PGRST_JWT_SECRET="$SECRET" public.ecr.aws/supabase/postgrest:v14.15 >/dev/null
 for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:54399/ && break; read -rt 1 <> <(:) || true; done
 IT_REST=http://127.0.0.1:54399 IT_SECRET="$SECRET" IT_DB="$DB" \
-  deno test --no-check --allow-env --allow-net --allow-run=docker --allow-read --allow-sys "$HERE/it.test.ts"
+  deno test --no-check --allow-env --allow-net --allow-run=docker --allow-read --allow-sys "$@" "$HERE/it.test.ts"

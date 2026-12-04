@@ -1,19 +1,39 @@
 # Pausa automática de campanhas Meta quando o chip cai
 
-Estado: branch `agent/meta-chip-guard-20261203`, **não publicado e não ativado**. Revisão independente aprovou publicar
-**somente em simulação**; há duas correções pendentes antes do modo real (fim deste documento). Cada passo de produção
-exige autorização vinculada ao hash do commit.
+Estado: branch `agent/meta-chip-guard-20261203`, **não publicado e não ativado**. Cada passo de produção exige
+autorização vinculada ao hash do commit; o veredito da última revisão independente está no relatório da fase.
 
 ## Como funciona
 
 1. O heartbeat usa a MESMA resposta de `/instance/status` que já consulta (nenhuma consulta extra). Só conta como queda:
    `connected=false`, `loggedIn=false`, `resetting` diferente de true e `instance.status` de queda. Timeout, erro,
-   401/403/5xx, resposta incompleta, CONNECTING, HIBERNATED e desconhecido interrompem a sequência.
-2. 4 seguidas (intervalo mínimo de 45 s) confirmam a queda. Depois disso só um CONNECTED a desfaz.
+   401/403/5xx, resposta incompleta, CONNECTING, HIBERNATED e desconhecido interrompem a sequência. Reconexão também
+   exige resposta coerente (`connected=true` com `loggedIn=false` não vale).
+2. 4 seguidas (intervalo mínimo de 45 s) confirmam a queda. Depois disso só um CONNECTED a desfaz. Não importa quanto
+   tempo a UazAPI ficou sem responder antes: se o chip foi visto conectado depois da ativação, a queda pausa sozinha.
 3. O heartbeat grava a intenção e chama a função `meta-chip-guard` na mesma execução (sem cron próprio).
 4. O executor pausa primeiro todas as campanhas ACTIVE com o código exato (de todos os chips), depois os conjuntos
    ACTIVE por `campaign_id`. Revalida antes de cada escrita. Sem teto de tentativas ou de re-pausas. Só envia PAUSED.
 5. Reconexão: encerra o episódio e avisa o que ficou pausado. Nada é reativado.
+
+## Concorrência e prazos
+
+- Cada observação é datada pelo INÍCIO da consulta. O banco só aceita estado calculado sobre a versão atual
+  (compare-and-set) e de consulta mais nova; o que for recusado é relido e recalculado, e não gera efeito.
+- A intenção só nasce se, com a contagem travada, aquela ainda é a queda atual.
+- O executor toma a intenção por 60 s (relógio do banco), renova antes de cada chamada à Meta e, antes de cada POST,
+  pede autorização atômica (posse, chave de emergência, queda atual). Perdeu a posse: para e não grava mais nada
+  (o banco recusa). Execução morta: outra assume em até 60 s.
+- Não há garantia de exatamente-uma-vez: um POST já em voo pode repetir `PAUSED` (idempotente). Antes de repetir, o
+  status real é lido.
+- Heartbeat: `/instance/status`, verificação de webhook e reconexão de ghost têm prazo de 10 s. O guard começa assim
+  que as respostas de status chegam, sem esperar o resto da varredura.
+
+## Timeouts do pg_net
+
+O agendador espera 5 s e desiste; a função continua. O pg_net envia em lotes: um job lento atrasa o lote seguinte em
+até 5 s. `status_code` nulo em `net._http_response` não significa que o heartbeat falhou. Aumentar
+`timeout_milliseconds` do cron é mudança de produção, ainda não feita.
 
 Alertas ao dono: falha/limite/token ("campanha possivelmente gastando"), 3 re-pausas em 60 min, 4+ quedas em 10 min,
 UazAPI sem resposta para metade dos conectados, chip sem vínculo seguro. Nenhum deles bloqueia pausa.
@@ -82,6 +102,8 @@ VALUES ('<conexão>', '<org>', '81', 'confirmed', '<quem>');
 - Revisar o plano: `SELECT object_type, object_name, ad_code, created_at FROM meta_guard_actions WHERE dry_run;`
 - Revisar o passivo retido: `SELECT * FROM meta_guard_intents WHERE status IN ('held','blocked');`
 - Definir `activated_at = now()` no momento da virada, `writes_enabled = true` e então `DRY_RUN=false`.
+  O banco grava `real_activated_at` na primeira vez que `writes_enabled` vira true: quem não foi visto conectado depois
+  disso fica retido, sem pausa em lote. Religar a chave depois não muda essa marca.
 - Sempre que religar depois de um período desligado, atualizar `activated_at = now()` antes.
 
 Aprovação do passivo (só quedas já existentes): `SELECT meta_guard_approve_intent('<intent>', '<quem>');`
@@ -99,18 +121,25 @@ SELECT ad_account_id, object_type, object_id, object_name, result, confirmed_at
   FROM meta_guard_actions WHERE NOT dry_run AND (result = 'paused' OR result = 'unconfirmed') ORDER BY confirmed_at DESC;
 ```
 
-## Pendências antes do modo real (revisão de 03/12, rodada 2)
+## Pendências abertas (revisão independente da Fase 2.2, não corrigidas)
 
-1. `save_meta_guard_streaks` aceita empate de `updated_at` e `last_heartbeat_at` pode retroceder com execuções
-   concorrentes. Proposta: comparação estrita e atualização monotônica.
-2. O lease de 2 min da intenção pode vencer numa execução longa (o orçamento de 60 s não cobre leituras/paginação).
-   Proposta: renovar o lease antes de cada escrita e abandonar a execução se o perder.
+**A implementação não está aprovada para publicação, nem em simulação.**
+
+1. (alta) O heartbeat grava o cadastro (`evolution_instances`) sem conferir a ordem: uma execução antiga que termine
+   depois pode sobrescrever o estado mais novo. Já é assim na versão publicada; o guard passou a começar antes dessas
+   gravações. Proposta: gravação condicionada ao início da consulta e guard liberado depois da gravação de estado.
+2. (alta) `updateIntent` compara só `version`: um executor que perdeu a posse ainda pode alterar status/agendamento da
+   intenção. As ações na Meta estão protegidas. Proposta: o executor exigir também o `fence`.
 
 ## Limitações conhecidas
 
 - Se a UazAPI responder "desconectado" de forma completa e coerente para todos, todos serão pausados: a API não permite
   distinguir. Há alerta de queda em massa e a chave de emergência.
-- Um chip que ficou mais de 60 min sem resposta válida entre o último CONNECTED e a queda fica retido, com alerta crítico.
+- Guard desligado por dias e religado sem atualizar `activated_at`: quedas do intervalo contam como novas e pausam.
+- Autorização e POST não são uma operação só: a chave de emergência ou a reconexão logo depois da autorização não
+  recolhem aquele POST.
+- Muitos chips ao mesmo tempo são atendidos em sequência; o que passar de 60 s de execução fica para o próximo minuto.
+- Instância cujo token passe a responder 401 nunca é confirmada como caída (401 é inconclusivo).
 - Chip que oscila (um CONNECTED a cada poucas consultas) não chega a ser confirmado.
 - Campanha mantida pausada por outra pessoa: os conjuntos dela não são tocados.
 - Campanha sem código no nome, ou código sem instância confirmada, não é protegida.

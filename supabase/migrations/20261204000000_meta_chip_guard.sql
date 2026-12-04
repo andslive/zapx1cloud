@@ -6,7 +6,9 @@ CREATE TABLE public.meta_guard_settings (
   organization_id uuid PRIMARY KEY REFERENCES public.organizations(id) ON DELETE CASCADE,
   activated_at timestamptz,                 -- quedas já existentes na ativação são passivo para revisão
   writes_enabled boolean NOT NULL DEFAULT false, -- chave de emergência, lida antes de cada escrita na Meta
-  last_heartbeat_at timestamptz
+  -- preenchido pelo banco na PRIMEIRA vez que a escrita é liberada: o que já estava caído antes disso é passivo
+  real_activated_at timestamptz,
+  last_heartbeat_at timestamptz             -- horário da última observação ACEITA; nunca retrocede
 );
 
 CREATE TABLE public.meta_guard_chip_codes (
@@ -53,7 +55,8 @@ CREATE TABLE public.meta_guard_streaks (
   outage_started_at timestamptz,
   last_disconnect_at timestamptz,
   last_result text NOT NULL,
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(), -- INÍCIO da consulta que gerou o estado
+  version integer NOT NULL DEFAULT 1        -- compare-and-set entre execuções do heartbeat
 );
 
 CREATE TABLE public.meta_guard_intents (
@@ -71,6 +74,10 @@ CREATE TABLE public.meta_guard_intents (
   approved_at timestamptz,
   approved_by text,
   version integer NOT NULL DEFAULT 0,
+  -- posse do executor (relógio do banco). fence cresce a cada posse e barra o dono anterior
+  lease_owner text,
+  lease_until timestamptz,
+  fence bigint NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (episode_id, dry_run)                -- episode_id = down_id da contagem
@@ -106,10 +113,14 @@ CREATE TABLE public.meta_guard_actions (
   association_source text NOT NULL CHECK (association_source IN ('name', 'manual')),
   run_id text NOT NULL,
   dry_run boolean NOT NULL,
+  fence bigint NOT NULL DEFAULT 0,          -- posse sob a qual a linha foi gravada
   created_at timestamptz NOT NULL DEFAULT now(),
   confirmed_at timestamptz
 );
 CREATE INDEX meta_guard_actions_intent ON public.meta_guard_actions (intent_id);
+-- no máximo uma ação em aberto por objeto da intenção
+CREATE UNIQUE INDEX meta_guard_actions_one_open ON public.meta_guard_actions (intent_id, object_id)
+  WHERE result IN ('planned', 'retry', 'unconfirmed');
 
 CREATE TABLE public.meta_guard_notifications (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -164,17 +175,124 @@ RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
    WHERE a.organization_id = p_organization_id AND a.ad_account_id = p_ad_account_id AND a.enabled
 $$;
 
--- Gravação em lote da contagem: observação atrasada nunca sobrescreve a mais nova.
+-- Gravação em lote da contagem, compare-and-set por linha. Só entra o que foi calculado sobre a versão atual E vem de
+-- uma consulta iniciada depois da que gerou o estado. Devolve o que entrou: o resto deve ser relido e recalculado.
 CREATE FUNCTION public.save_meta_guard_streaks(p_rows jsonb)
-RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+RETURNS SETOF uuid LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
   INSERT INTO public.meta_guard_streaks AS s
-    SELECT * FROM jsonb_populate_recordset(NULL::public.meta_guard_streaks, p_rows)
+    SELECT * FROM jsonb_populate_recordset(NULL::public.meta_guard_streaks, p_rows) r
+    ORDER BY r.connection_id                -- mesma ordem de trava em execuções concorrentes
   ON CONFLICT (connection_id) DO UPDATE SET
     down_id = excluded.down_id, streak = excluded.streak, confirmed_at = excluded.confirmed_at, stale = excluded.stale,
     armed_at = excluded.armed_at, outage_started_at = excluded.outage_started_at,
-    last_disconnect_at = excluded.last_disconnect_at, last_result = excluded.last_result, updated_at = excluded.updated_at
-  WHERE s.updated_at <= excluded.updated_at AND s.organization_id = excluded.organization_id
+    last_disconnect_at = excluded.last_disconnect_at, last_result = excluded.last_result, updated_at = excluded.updated_at,
+    version = excluded.version
+  WHERE s.version = excluded.version - 1 AND s.updated_at < excluded.updated_at AND s.organization_id = excluded.organization_id
+  RETURNING s.connection_id
 $$;
+
+CREATE FUNCTION public.touch_meta_guard_heartbeat(p_organization_id uuid, p_at timestamptz)
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+  UPDATE public.meta_guard_settings SET last_heartbeat_at = GREATEST(COALESCE(last_heartbeat_at, p_at), p_at)
+   WHERE organization_id = p_organization_id
+$$;
+
+-- Cria (ou reavalia, se estava sem vínculo seguro) a intenção de UMA queda, com a contagem travada: execução atrasada
+-- não recria episódio encerrado nem duplica. Devolve NULL quando não há nada a fazer.
+CREATE FUNCTION public.meta_guard_open_intent(p jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE r public.meta_guard_intents; v public.meta_guard_intents;
+BEGIN
+  v := jsonb_populate_record(NULL::public.meta_guard_intents, p);
+  PERFORM 1 FROM public.meta_guard_streaks s
+    WHERE s.connection_id = v.connection_id AND s.organization_id = v.organization_id AND s.down_id = v.episode_id
+      AND s.confirmed_at IS NOT NULL AND NOT s.stale
+    FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  INSERT INTO public.meta_guard_intents
+    (organization_id, connection_id, ad_code, episode_id, dry_run, status, status_reason, next_attempt_at)
+  VALUES (v.organization_id, v.connection_id, v.ad_code, v.episode_id, v.dry_run, v.status, v.status_reason, v.next_attempt_at)
+  ON CONFLICT (episode_id, dry_run) DO UPDATE SET
+    status = excluded.status, status_reason = excluded.status_reason, ad_code = excluded.ad_code,
+    next_attempt_at = excluded.next_attempt_at, version = public.meta_guard_intents.version + 1, updated_at = now()
+    WHERE public.meta_guard_intents.status = 'blocked' AND excluded.status <> 'blocked'
+  RETURNING * INTO r;
+  IF r.id IS NULL THEN RETURN NULL; END IF;
+  RETURN to_jsonb(r);
+END $$;
+
+-- Posse da intenção. Não mexe em version: a reconexão gravada pelo heartbeat continua vencendo o executor.
+CREATE FUNCTION public.meta_guard_claim_intent(p_intent_id uuid, p_owner text, p_ttl_ms integer, p_due timestamptz)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE r public.meta_guard_intents;
+BEGIN
+  UPDATE public.meta_guard_intents
+     SET lease_owner = p_owner, lease_until = clock_timestamp() + make_interval(secs => p_ttl_ms / 1000.0), fence = fence + 1
+   WHERE id = p_intent_id AND status IN ('pending', 'enforcing', 'recovered')
+     AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+     AND next_attempt_at IS NOT NULL AND next_attempt_at <= p_due
+  RETURNING * INTO r;
+  IF r.id IS NULL THEN RETURN NULL; END IF;
+  RETURN to_jsonb(r);
+END $$;
+
+CREATE FUNCTION public.meta_guard_renew_lease(p_intent_id uuid, p_owner text, p_fence bigint, p_ttl_ms integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  UPDATE public.meta_guard_intents SET lease_until = clock_timestamp() + make_interval(secs => p_ttl_ms / 1000.0)
+   WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence;
+  RETURN FOUND;
+END $$;
+
+CREATE FUNCTION public.meta_guard_release_lease(p_intent_id uuid, p_owner text, p_fence bigint)
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+  UPDATE public.meta_guard_intents SET lease_owner = NULL, lease_until = NULL
+   WHERE id = p_intent_id AND lease_owner = p_owner AND fence = p_fence
+$$;
+
+-- Última autorização antes de um POST, numa transação só: posse, intenção, chave de emergência e queda atual.
+-- Depois do retorno ainda existe a janela da própria chamada HTTP; um POST só pede PAUSED.
+CREATE FUNCTION public.meta_guard_authorize_write(
+  p_intent_id uuid, p_owner text, p_fence bigint, p_ttl_ms integer, p_min_evidence timestamptz)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE i public.meta_guard_intents; s public.meta_guard_streaks; w boolean;
+BEGIN
+  SELECT * INTO i FROM public.meta_guard_intents WHERE id = p_intent_id FOR UPDATE;
+  IF NOT FOUND OR i.lease_owner IS DISTINCT FROM p_owner OR i.fence <> p_fence THEN RETURN 'lease_lost'; END IF;
+  IF i.dry_run THEN RETURN 'dry_run'; END IF;
+  IF i.status NOT IN ('pending', 'enforcing') THEN RETURN 'intent_closed'; END IF;
+  SELECT writes_enabled INTO w FROM public.meta_guard_settings WHERE organization_id = i.organization_id;
+  IF w IS NOT TRUE THEN RETURN 'kill_switch'; END IF;
+  SELECT * INTO s FROM public.meta_guard_streaks WHERE connection_id = i.connection_id;
+  IF NOT FOUND OR s.down_id IS DISTINCT FROM i.episode_id THEN RETURN 'reconnected'; END IF;
+  IF s.confirmed_at IS NULL OR s.stale THEN RETURN 'reconfirming'; END IF;
+  IF s.updated_at < p_min_evidence THEN RETURN 'evidence_stale'; END IF;
+  UPDATE public.meta_guard_intents SET lease_until = clock_timestamp() + make_interval(secs => p_ttl_ms / 1000.0)
+   WHERE id = p_intent_id;
+  RETURN 'ok';
+END $$;
+
+-- Fencing: toda gravação de ação exige a posse ATUAL da intenção. O executor que perdeu a vez não altera nada.
+CREATE FUNCTION public.meta_guard_check_fence()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE f bigint;
+BEGIN
+  SELECT fence INTO f FROM public.meta_guard_intents WHERE id = NEW.intent_id FOR SHARE;
+  IF f IS DISTINCT FROM NEW.fence THEN RAISE EXCEPTION 'meta_guard_lease_lost' USING ERRCODE = 'P0MG1'; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER meta_guard_actions_fence BEFORE INSERT OR UPDATE ON public.meta_guard_actions
+  FOR EACH ROW EXECUTE FUNCTION public.meta_guard_check_fence();
+
+CREATE FUNCTION public.meta_guard_mark_real_activation()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' THEN NEW.real_activated_at := COALESCE(OLD.real_activated_at, NEW.real_activated_at); END IF;
+  IF NEW.writes_enabled AND NEW.real_activated_at IS NULL THEN NEW.real_activated_at := now(); END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER meta_guard_settings_real_activation BEFORE INSERT OR UPDATE ON public.meta_guard_settings
+  FOR EACH ROW EXECUTE FUNCTION public.meta_guard_mark_real_activation();
 
 -- Só para o passivo retido (quedas já existentes na ativação). Queda nova não passa por aprovação.
 CREATE FUNCTION public.meta_guard_approve_intent(p_intent_id uuid, p_approver text)
@@ -189,11 +307,17 @@ BEGIN
   RETURN FOUND;
 END $$;
 
-REVOKE ALL ON FUNCTION public.set_meta_guard_token(uuid, text, text) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.get_meta_guard_token(uuid, text) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.meta_guard_approve_intent(uuid, text) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.save_meta_guard_streaks(jsonb) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.set_meta_guard_token(uuid, text, text) TO service_role;
-GRANT EXECUTE ON FUNCTION public.get_meta_guard_token(uuid, text) TO service_role;
-GRANT EXECUTE ON FUNCTION public.meta_guard_approve_intent(uuid, text) TO service_role;
-GRANT EXECUTE ON FUNCTION public.save_meta_guard_streaks(jsonb) TO service_role;
+DO $$
+DECLARE f text;
+BEGIN
+  FOREACH f IN ARRAY ARRAY[
+    'set_meta_guard_token(uuid, text, text)', 'get_meta_guard_token(uuid, text)', 'meta_guard_approve_intent(uuid, text)',
+    'save_meta_guard_streaks(jsonb)', 'touch_meta_guard_heartbeat(uuid, timestamptz)', 'meta_guard_open_intent(jsonb)',
+    'meta_guard_claim_intent(uuid, text, integer, timestamptz)', 'meta_guard_renew_lease(uuid, text, bigint, integer)',
+    'meta_guard_release_lease(uuid, text, bigint)', 'meta_guard_authorize_write(uuid, text, bigint, integer, timestamptz)',
+    'meta_guard_check_fence()', 'meta_guard_mark_real_activation()'
+  ] LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION public.%s FROM PUBLIC, anon, authenticated', f);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.%s TO service_role', f);
+  END LOOP;
+END $$;

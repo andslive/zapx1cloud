@@ -18,6 +18,10 @@ import { recordGuardObservations } from "../_shared/meta-chip-guard/record.ts";
 import { inconclusiveObservation, type Observation, observationFromStatus } from "../_shared/meta-chip-guard/streak.ts";
 import { createSupabaseGuardStore } from "../_shared/meta-chip-guard/store.ts";
 
+/** Nenhuma chamada por instância à UazAPI fica pendurada: sem isto uma instância travada segura a varredura inteira. */
+const UAZAPI_TIMEOUT_MS = 10_000;
+const uazapiSignal = () => AbortSignal.timeout(UAZAPI_TIMEOUT_MS);
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -174,7 +178,8 @@ async function checkGhostConnection(supabase: any, inst: any, statusData: any, p
         // Etapa 1: Reconnect leve
         await fetch(`${uazapiUrl}/instance/connect`, { 
             method: "POST", 
-            headers: { "token": token } 
+            headers: { "token": token },
+            signal: uazapiSignal(),
         }).catch(() => {});
 
         // Update instance metadata
@@ -363,14 +368,16 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     try {
         let res = await fetch(`${uazapiUrl}/webhook/instance/${inst.name}`, {
             method: "GET",
-            headers: { "token": token }
+            headers: { "token": token },
+            signal: uazapiSignal(),
         });
 
         // Retry with /webhook if /webhook/instance fails
         if (!res.ok) {
            res = await fetch(`${uazapiUrl}/webhook`, {
                 method: "GET",
-                headers: { "token": token }
+                headers: { "token": token },
+                signal: uazapiSignal(),
             });
         }
 
@@ -380,7 +387,11 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
         let remoteEvents = [];
 
         if (res.ok) {
-            const data = await res.json().catch(() => ([]));
+            // prazo estourado no meio do corpo é erro: não pode virar "webhook ausente" e disparar reparo
+            const data = await res.json().catch((e) => {
+                if (e?.name === "TimeoutError" || e?.name === "AbortError") throw e;
+                return [];
+            });
             const webhook = Array.isArray(data) ? data[0] : data;
             remoteUrl = webhook?.url || "";
             remoteEvents = webhook?.events || [];
@@ -402,7 +413,8 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
             let repairRes = await fetch(`${uazapiUrl}/webhook/set`, {
                 method: "POST",
                 headers: { "token": token, "Content-Type": "application/json" },
-                body: JSON.stringify({ url: webhookUrl, enabled: true, events: defaultEvents })
+                body: JSON.stringify({ url: webhookUrl, enabled: true, events: defaultEvents }),
+                signal: uazapiSignal(),
             });
 
             // Retry with /webhook if /webhook/set fails
@@ -410,7 +422,8 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
                 repairRes = await fetch(`${uazapiUrl}/webhook`, {
                     method: "POST",
                     headers: { "token": token, "Content-Type": "application/json" },
-                    body: JSON.stringify({ url: webhookUrl, enabled: true, events: defaultEvents })
+                    body: JSON.stringify({ url: webhookUrl, enabled: true, events: defaultEvents }),
+                    signal: uazapiSignal(),
                 });
             }
 
@@ -440,7 +453,7 @@ async function processWebhookHealth(supabase: any, inst: any, platformSettings: 
     }
 }
 
-async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null) {
+async function processInstanceHealth(supabase: any, inst: any, platformSettings: any, source: string = 'cron', presencePolicies: Map<string, DesiredPresence> = new Map(), observations: Observation[] | null = null, statusAnswered: () => void = () => {}) {
 
     const uazapiUrl = String(platformSettings?.uazapi_url || "").replace(/\/$/, "");
     const token = inst.instance_token || platformSettings?.uazapi_admin_token;
@@ -451,20 +464,30 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
 
     if (!token || !uazapiUrl) {
         watch?.push(inconclusiveObservation(inst, "not_configured", new Date()));
+        statusAnswered();
         return;
     }
 
+    // a observação é datada pelo INÍCIO da consulta
+    const askedAt = new Date();
     try {
+        const signal = uazapiSignal();
         const res = await fetch(`${uazapiUrl}/instance/status`, {
             method: "GET",
-            headers: { "token": token }
+            headers: { "token": token },
+            signal,
         });
 
-        const data = await res.json().catch(() => ({}));
+        // corpo ilegível segue como antes ({}); prazo estourado no meio do corpo é erro, nunca vira "estado UNKNOWN"
+        const data = await res.json().catch((e) => {
+            if (signal.aborted) throw e;
+            return {};
+        });
         if (watch) {
-            watch.push(observationFromStatus(inst, res.ok, res.status, data, new Date()));
+            watch.push(observationFromStatus(inst, res.ok, res.status, data, askedAt));
             observed = true;
         }
+        statusAnswered();
         
         // [UAZAPI_RAW_STATUS] — achado de segurança corrigido: o corpo
         // bruto de GET /instance/status inclui o token em texto puro;
@@ -681,7 +704,8 @@ async function processInstanceHealth(supabase: any, inst: any, platformSettings:
         await processWebhookHealth(supabase, inst, platformSettings);
 
     } catch (err) {
-        if (watch && !observed) watch.push(inconclusiveObservation(inst, "request_failed", new Date()));
+        if (watch && !observed) watch.push(inconclusiveObservation(inst, "request_failed", askedAt));
+        statusAnswered();
 
         console.error(`[uazapi-heartbeat] health check failed for ${inst.name}:`, err.message);
     }
@@ -844,6 +868,7 @@ Deno.serve(async (req) => {
     }
 
     const { data: instances } = await query;
+    let guardRecorded: Promise<void> | null = null;
 
     if (instances && instances.length > 0) {
         console.log(`[uazapi-heartbeat] processing ${instances.length} instances for sync...`);
@@ -855,11 +880,18 @@ Deno.serve(async (req) => {
         // (duas instanciações distintas resolvidas via esm.sh) — não é
         // mudança de comportamento.
         const presencePolicies = await loadEnabledPresencePolicies(supabase as any);
-        await Promise.all(instances.map(inst => processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations)));
+        // 2a. A pausa não espera o resto da varredura (webhook, perfil, presença): registro e disparo começam assim que
+        // todas as consultas de STATUS terminaram (respondidas ou no prazo). Nunca interrompe o heartbeat.
+        const answered: Promise<void>[] = [];
+        const sweep = instances.map((inst) => {
+            let done!: () => void; // resolver mais de uma vez não tem efeito
+            answered.push(new Promise<void>((resolve) => { done = resolve; }));
+            return processInstanceHealth(supabase, inst, platformSettings, source, presencePolicies, observations, done).finally(done);
+        });
+        if (observations) guardRecorded = Promise.all(answered).then(() => recordAndDispatchGuard(supabase, guardConfig, observations));
+        await Promise.all(sweep);
     }
-
-    // 2a. Registro e disparo imediato da pausa, antes das etapas demoradas; nunca interrompe o heartbeat.
-    if (observations) await recordAndDispatchGuard(supabase, guardConfig, observations);
+    await guardRecorded;
 
     // 2b. Episódios de desconexão vencidos (confirmação direta na UazAPI + alerta único). Persistente no banco.
     const episodesResult = await processDisconnectEpisodes(supabase, platformSettings);

@@ -6,8 +6,6 @@ import { classifyStatus } from "../connection-alerts/status.ts";
 
 export const MIN_SPACING_MS = 45_000;
 export const STALE_GAP_MS = 10 * 60_000;
-/** Queda que começa até este tempo depois da última vez conectado é "nova"; fora disso é passivo. */
-export const FRESH_OUTAGE_MS = 60 * 60_000;
 
 export type ObservationKind = "connected" | "disconnected" | "inconclusive";
 
@@ -17,6 +15,7 @@ export interface Observation {
   kind: ObservationKind;
   /** estado explícito, instance.status bruto e motivo informado (para auditoria) */
   detail: string;
+  /** INÍCIO da consulta: resposta travada que chega depois nunca vence uma consulta mais nova */
   at: Date;
 }
 
@@ -34,7 +33,10 @@ export interface Streak {
   outage_started_at: string | null;
   last_disconnect_at: string | null;
   last_result: string;
+  /** início da consulta que gerou este estado */
   updated_at: string;
+  /** compare-and-set entre execuções do heartbeat */
+  version: number;
 }
 
 const DOWN_INSTANCE_STATES = new Set(["DISCONNECTED", "CLOSE", "CLOSED", "LOGGED_OUT", "LOGGEDOUT", "OFFLINE"]);
@@ -57,6 +59,11 @@ export function observationFromStatus(
   let kind: ObservationKind = base.kind;
   let detail = base.kind === "inconclusive" ? base.reason : base.state;
   const raw = safeText(body?.instance?.status).toUpperCase();
+  if (kind === "connected") {
+    // resposta contraditória não desfaz uma queda nem arma uma nova
+    const s = body?.status;
+    if (s?.connected === false || s?.loggedIn === false || DOWN_INSTANCE_STATES.has(raw)) kind = "inconclusive";
+  }
   if (kind === "disconnected") {
     const s = body?.status;
     const coherent = !!s && typeof s === "object" && s.connected === false && s.loggedIn === false && s.resetting !== true &&
@@ -75,12 +82,12 @@ export function inconclusiveObservation(conn: { id: string; organization_id: str
 }
 
 export function nextStreak(prev: Streak | null, obs: Observation, confirmations: number, newId: () => string): Streak {
-  // gravação atrasada nunca sobrescreve observação mais nova
-  if (prev && obs.at.getTime() < Date.parse(prev.updated_at)) return prev;
+  // consulta que não começou depois da que gerou o estado (atrasada ou repetida) nunca altera nada
+  if (prev && obs.at.getTime() <= Date.parse(prev.updated_at)) return prev;
   const at = obs.at.toISOString();
   const s: Streak = prev ? { ...prev } : {
     connection_id: obs.connection_id, organization_id: obs.organization_id, down_id: null, streak: 0, confirmed_at: null,
-    stale: false, armed_at: null, outage_started_at: null, last_disconnect_at: null, last_result: "", updated_at: at,
+    stale: false, armed_at: null, outage_started_at: null, last_disconnect_at: null, last_result: "", updated_at: at, version: 0,
   };
   const gap = !!prev && obs.at.getTime() - Date.parse(prev.updated_at) > STALE_GAP_MS;
   if (gap) {
@@ -89,6 +96,7 @@ export function nextStreak(prev: Streak | null, obs: Observation, confirmations:
     else s.down_id = null;
   }
   s.updated_at = at;
+  s.version = (prev?.version ?? 0) + 1;
   s.last_result = `${obs.kind}:${obs.detail}`;
 
   if (obs.kind === "connected") {
@@ -113,9 +121,22 @@ export function nextStreak(prev: Streak | null, obs: Observation, confirmations:
   return s;
 }
 
-/** Pausa automática só para queda que o guard viu acontecer depois da ativação. O resto é passivo (revisão humana). */
+/**
+ * Pausa automática só para queda que o guard viu acontecer depois da ativação (viu CONNECTED depois dela). Quanto tempo
+ * a UazAPI ficou sem responder no meio não importa. O que nunca foi visto conectado desde então é passivo.
+ */
 export function isFreshOutage(s: Streak, activatedAt: string | null): boolean {
   if (!activatedAt || !s.armed_at || !s.outage_started_at) return false;
-  const armed = Date.parse(s.armed_at);
-  return armed >= Date.parse(activatedAt) && Date.parse(s.outage_started_at) - armed <= FRESH_OUTAGE_MS;
+  return Date.parse(s.armed_at) >= Date.parse(activatedAt);
+}
+
+/** Em modo real, a linha de corte também é a primeira vez que a escrita foi liberada. Sem ela, tudo é passivo. */
+export function activationCutoff(
+  settings: { activated_at: string | null; real_activated_at: string | null },
+  dryRun: boolean,
+): string | null {
+  const { activated_at: a, real_activated_at: r } = settings;
+  if (dryRun) return a;
+  if (!a || !r) return null;
+  return Date.parse(a) >= Date.parse(r) ? a : r;
 }

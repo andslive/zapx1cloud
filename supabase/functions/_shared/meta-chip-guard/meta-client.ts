@@ -68,11 +68,14 @@ export function createMetaClient(opts: {
   allowWrites: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** antes de CADA requisição (inclusive cada página): o executor renova a posse aqui */
+  beforeRequest?: () => Promise<void>;
 }): MetaClient {
   const f = opts.fetchImpl ?? fetch;
   const base = `https://${HOST}/${opts.version}`;
 
   async function call(url: string, init: RequestInit = {}): Promise<any> {
+    await opts.beforeRequest?.();
     let res: Response;
     try {
       res = await f(url, {

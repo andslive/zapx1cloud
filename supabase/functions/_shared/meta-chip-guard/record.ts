@@ -4,8 +4,8 @@
  */
 import type { GuardConfig } from "./config.ts";
 import { resolveMapping } from "./match.ts";
-import { isFreshOutage, nextStreak, type Observation, type Streak } from "./streak.ts";
-import type { GuardStore, Intent, IntentStatus, Notification, Settings } from "./types.ts";
+import { activationCutoff, isFreshOutage, nextStreak, type Observation, type Streak } from "./streak.ts";
+import type { GuardStore, IntentStatus, Notification, Settings } from "./types.ts";
 
 export interface RecordDeps {
   store: GuardStore;
@@ -18,6 +18,8 @@ export interface RecordDeps {
 export const HEALTH_MIN_SAMPLE = 5;
 export const HEALTH_RATIO = 0.5;
 const HALF_HOUR = 30 * 60_000;
+/** execuções sobrepostas são poucas; o que sobrar depois disto é reobservado no próximo tick */
+const CAS_ATTEMPTS = 5;
 
 export async function recordGuardObservations(deps: RecordDeps, observations: Observation[]): Promise<void> {
   if (!deps.config.enabled) return;
@@ -37,25 +39,35 @@ async function recordForOrg(deps: RecordDeps, settings: Settings, observations: 
   const notify = (n: Omit<Notification, "organization_id">) =>
     !config.dryRun || config.notifyInDryRun ? store.enqueueNotification({ organization_id: orgId, ...n }) : Promise.resolve(false);
 
-  const streaks = new Map((await store.listStreaks(orgId)).map((s) => [s.connection_id, s]));
-  const changed: Streak[] = [];
+  // compare-and-set: relê e recalcula o que outra execução gravou no meio. Só o que o banco ACEITOU gera efeito.
+  let streaks = new Map<string, Streak>();
+  let queue = observations;
   const applied: Observation[] = [];
   let watched = 0, lost = 0;
-  for (const obs of observations) {
-    const prev = streaks.get(obs.connection_id) ?? null;
-    const next = nextStreak(prev, obs, config.confirmations, newId);
-    // saúde da UazAPI: só entre os que estavam conectados
-    if (prev?.armed_at && !prev.outage_started_at) {
-      watched++;
-      if (obs.kind === "inconclusive") lost++;
+  for (let attempt = 0; attempt < CAS_ATTEMPTS && queue.length; attempt++) {
+    streaks = new Map((await store.listStreaks(orgId)).map((s) => [s.connection_id, s]));
+    const changed = new Map<string, { row: Streak; obs: Observation; wasArmed: boolean }>();
+    for (const obs of queue) {
+      const prev = streaks.get(obs.connection_id) ?? null;
+      const next = nextStreak(prev, obs, config.confirmations, newId);
+      if (next !== prev) changed.set(obs.connection_id, { row: next, obs, wasArmed: !!prev?.armed_at && !prev.outage_started_at });
     }
-    if (next === prev) continue;
-    streaks.set(obs.connection_id, next);
-    changed.push(next);
-    applied.push(obs);
+    const saved = new Set(await store.saveStreaks([...changed.values()].map((c) => c.row)));
+    queue = [];
+    for (const [id, c] of changed) {
+      if (!saved.has(id)) { queue.push(c.obs); continue; }
+      streaks.set(id, c.row);
+      applied.push(c.obs);
+      // saúde da UazAPI: só entre os que estavam conectados
+      if (c.wasArmed) {
+        watched++;
+        if (c.obs.kind === "inconclusive") lost++;
+      }
+    }
   }
-  await store.saveStreaks(changed);
-  await store.patchSettings(orgId, { last_heartbeat_at: now.toISOString() });
+  if (queue.length) deps.log("streak_conflict", { organization_id: orgId, dropped: queue.length });
+  if (!applied.length) return; // nada novo: nem o horário do heartbeat avança
+  await store.touchHeartbeat(orgId, new Date(Math.max(...applied.map((o) => o.at.getTime()))));
 
   const open = await store.listOpenIntents(orgId);
   let instances: Awaited<ReturnType<GuardStore["listInstances"]>> | null = null;
@@ -90,26 +102,16 @@ async function recordForOrg(deps: RecordDeps, settings: Settings, observations: 
     let status: IntentStatus = "pending";
     let reason: string | null = null;
     if (!mapping.ok) { status = "blocked"; reason = mapping.reason; }
-    else if (!isFreshOutage(streak, settings.activated_at) || simulated) { status = "held"; reason = "backlog"; }
+    else if (!isFreshOutage(streak, activationCutoff(settings, config.dryRun)) || simulated) { status = "held"; reason = "backlog"; }
+    if (existing && status === "blocked") continue; // continua sem vínculo seguro
 
-    let intent: Intent;
-    if (existing) {
-      if (status === "blocked") continue; // continua sem vínculo seguro
-      const updated = await store.updateIntent(existing, {
-        status, status_reason: reason, ad_code: mapping.ok ? mapping.code : null,
-        next_attempt_at: status === "pending" ? now.toISOString() : null,
-      });
-      if (!updated) continue;
-      intent = updated;
-    } else {
-      const r = await store.createIntent({
-        organization_id: orgId, connection_id: obs.connection_id, ad_code: mapping.ok ? mapping.code : null,
-        episode_id: streak.down_id, dry_run: config.dryRun, status, status_reason: reason,
-        next_attempt_at: status === "pending" ? now.toISOString() : null,
-      });
-      if (!r.created) continue;
-      intent = r.intent;
-    }
+    // o banco confere, com a contagem travada, se esta ainda é a queda atual
+    const intent = await store.openIntent({
+      organization_id: orgId, connection_id: obs.connection_id, ad_code: mapping.ok ? mapping.code : null,
+      episode_id: streak.down_id, dry_run: config.dryRun, status, status_reason: reason,
+      next_attempt_at: status === "pending" ? now.toISOString() : null,
+    });
+    if (!intent) continue;
     deps.log("intent", { connection_id: obs.connection_id, intent: intent.id, status, reason });
     // passivo da ativação é revisado pelo inventário; queda vista acontecendo e não executada é alerta
     if (status !== "pending" && streak.armed_at) {

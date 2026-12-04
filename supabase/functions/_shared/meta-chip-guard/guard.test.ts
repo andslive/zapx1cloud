@@ -28,8 +28,9 @@ function world(campaigns: FakeCampaign[], env: Record<string, string> = {}) {
   const meta = new FakeMeta(campaigns);
   const config: GuardConfig = loadGuardConfig((k) => ({ META_CHIP_GUARD_ENABLED: "true", META_CHIP_GUARD_DRY_RUN: "false", ...env })[k]);
   let now = T0;
+  store.clock = () => now;
   let seq = 0;
-  store.settings.set(ORG, { organization_id: ORG, activated_at: new Date(T0 - MIN).toISOString(), writes_enabled: true, last_heartbeat_at: null });
+  store.settings.set(ORG, { organization_id: ORG, activated_at: new Date(T0 - MIN).toISOString(), writes_enabled: true, real_activated_at: new Date(T0 - MIN).toISOString(), last_heartbeat_at: null });
   for (const a of ACC) { store.accounts.push({ organization_id: ORG, ad_account_id: a, name: a, blocked_until: null }); store.tokens.set(a, "token"); }
   const log = () => {};
   const instance = (id: string) => store.instances.find((i) => i.id === id)!;
@@ -49,7 +50,7 @@ function world(campaigns: FakeCampaign[], env: Record<string, string> = {}) {
     if (seenConnected) await beat([[id, "connected"]], 1000);
   };
   const down = async (id: string, times: number) => { for (let i = 0; i < times; i++) await beat([[id, "disconnected"]]); };
-  const run = () => runExecutor({ store, config, now: () => new Date(now), runId: "run", createClient: (_t, w) => meta.client(w), log });
+  const run = () => runExecutor({ store, config, now: () => new Date(now), runId: "run", createClient: (_t, w, before) => meta.client(w, before), log });
   /** passa o tempo com o chip ainda caído e roda o executor */
   const cycle = async (id: string, ms = MIN) => { await beat([[id, "disconnected"]], ms); const r = await run(); return r; };
   const status = (id: string) => meta.find(id)!.status;
@@ -340,7 +341,7 @@ Deno.test("chave de emergência no banco interrompe imediatamente, no meio da ex
   const real = w.meta.client(true);
   await runExecutor({
     store: w.store, config: w.config, now: () => new Date(w.now()), runId: "r", log: () => {},
-    createClient: () => ({ ...real, pause: async (id) => { await real.pause(id); await w.store.patchSettings(ORG, { writes_enabled: false }); } }),
+    createClient: () => ({ ...real, pause: async (id) => { await real.pause(id); await Promise.resolve(Object.assign(w.store.settings.get(ORG)!, { writes_enabled: false })); } }),
   });
   assertEquals(w.meta.writes, ["900001"]);
 });
@@ -518,9 +519,224 @@ Deno.test("chave desligada durante o registro prévio ao POST impede o envio", a
   await w.down("c81", 4);
   const update = w.store.updateAction.bind(w.store);
   w.store.updateAction = async (id, patch) => {
-    if (patch.write_sent) await w.store.patchSettings(ORG, { writes_enabled: false });
+    if (patch.write_sent) await Promise.resolve(Object.assign(w.store.settings.get(ORG)!, { writes_enabled: false }));
     return update(id, patch);
   };
   await w.run();
   assertEquals([w.meta.writes.length, w.store.actions[0].write_sent], [0, false]);
+});
+
+// ---------- Fase 2.2: concorrência do heartbeat, posse do executor e regra dos 60 minutos ----------
+
+/** execução do heartbeat com a hora de INÍCIO da consulta escolhida pelo teste */
+function record(w: ReturnType<typeof world>, c: string, kind: ObservationKind, at: number) {
+  let seq = 100;
+  return recordGuardObservations(
+    { store: w.store, config: w.config, now: () => new Date(w.now()), log: () => {}, newId: () => `down-x${++seq}` },
+    [{ organization_id: ORG, connection_id: c, kind, detail: kind, at: new Date(at) }],
+  );
+}
+
+/** roda `other` entre a leitura e a gravação da próxima execução */
+function interleave(w: ReturnType<typeof world>, other: () => Promise<unknown>) {
+  const original = w.store.listStreaks.bind(w.store);
+  w.store.listStreaks = async (org) => {
+    w.store.listStreaks = original;
+    const read = await original(org);
+    await other();
+    return read;
+  };
+}
+
+const streakOf = (w: ReturnType<typeof world>, c: string) => w.store.streaks.get(c)!;
+
+Deno.test("heartbeat concorrente: a mesma queda não conta duas vezes e o contador é atômico", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 2);
+  w.tick(61_000);
+  const at = w.now();
+  interleave(w, () => record(w, "c81", "disconnected", at));
+  await record(w, "c81", "disconnected", at + 5);
+  assertEquals([streakOf(w, "c81").streak, w.store.intents.length], [3, 0]);
+});
+
+Deno.test("heartbeat concorrente: CONNECTED gravado no meio não é sobrescrito por contagem calculada sobre dado velho", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 3);
+  w.tick(61_000);
+  const at = w.now();
+  interleave(w, () => record(w, "c81", "connected", at));
+  await record(w, "c81", "disconnected", at + 5_000); // começou depois: conta como 1ª de uma queda nova
+  assertEquals([streakOf(w, "c81").streak, streakOf(w, "c81").confirmed_at, w.store.intents.length], [1, null, 0]);
+});
+
+Deno.test("observação antiga que chega depois não altera nada: nem DISCONNECTED nem CONNECTED, e o horário não retrocede", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 3);
+  const old = w.now() - 30_000;
+  await w.beat([["c81", "connected"]]);
+  const after = { ...streakOf(w, "c81") };
+  const heartbeat = w.store.settings.get(ORG)!.last_heartbeat_at;
+  await record(w, "c81", "disconnected", old);
+  assertEquals(streakOf(w, "c81"), after);
+  assertEquals(w.store.settings.get(ORG)!.last_heartbeat_at, heartbeat);
+
+  await w.down("c81", 4);
+  const confirmed = { ...streakOf(w, "c81") };
+  await record(w, "c81", "connected", old);
+  assertEquals(streakOf(w, "c81"), confirmed);
+});
+
+Deno.test("execução atrasada não recria episódio encerrado; duas confirmações simultâneas criam uma intenção", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 3);
+  w.tick(61_000);
+  const at = w.now();
+  // entre gravar a 4ª e criar a intenção, o chip reconecta
+  const open = w.store.openIntent.bind(w.store);
+  w.store.openIntent = async (i) => {
+    w.store.openIntent = open;
+    await record(w, "c81", "connected", at + 1_000);
+    return await open(i);
+  };
+  await record(w, "c81", "disconnected", at);
+  assertEquals(w.store.intents.length, 0);
+
+  w.tick(10_000);
+  await w.down("c81", 3);
+  w.tick(61_000);
+  const t = w.now();
+  interleave(w, () => record(w, "c81", "disconnected", t));
+  await record(w, "c81", "disconnected", t + 1);
+  assertEquals(w.store.intents.length, 1);
+});
+
+Deno.test("resposta contraditória não é reconexão", () => {
+  const kind = (body: any) => observationFromStatus({ id: "c", organization_id: ORG }, true, 200, body, new Date(T0)).kind;
+  for (const body of [
+    { status: { connected: true, loggedIn: false }, instance: { status: "connected" } },
+    { status: { connected: true, loggedIn: true }, instance: { status: "disconnected" } },
+  ]) assertEquals(kind(body), "inconclusive", JSON.stringify(body));
+});
+
+Deno.test("mais de 60 min sem resposta e depois 4 confirmações: pausa sem aprovação", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  for (let i = 0; i < 90; i++) await w.beat([["c81", "inconclusive"]]);
+  await w.run();
+  assertEquals([w.store.intents.length, w.meta.writes.length], [0, 0]);
+  await w.down("c81", 4);
+  await w.run();
+  assertEquals(w.meta.writes, ["900001", "700001"]);
+
+  // o mesmo quando nem o heartbeat rodou por 90 min
+  const g = world([camp(1, "CHIP81-a")]);
+  await g.chip("c81", "81");
+  g.tick(90 * MIN);
+  await g.down("c81", 4);
+  await g.run();
+  assertEquals(g.meta.writes, ["900001", "700001"]);
+});
+
+Deno.test("passivo: em modo real, o que já estava caído antes da primeira liberação de escrita fica retido", async () => {
+  for (const real of [null, new Date(T0 + 30 * MIN).toISOString()]) {
+    const w = world([camp(1, "CHIP81-a")]);
+    await w.chip("c81", "81");
+    w.store.settings.get(ORG)!.real_activated_at = real;
+    await w.down("c81", 4);
+    await w.run();
+    assertEquals([w.store.intents.map((i) => i.status), w.meta.writes.length], [["held"], 0], String(real));
+  }
+});
+
+Deno.test("posse: execução longa renova antes de cada chamada e nenhuma outra assume", async () => {
+  const w = world([camp(1, "CHIP81-a"), camp(2, "CHIP81-b", { account: ACC[1] })]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  w.config.runBudgetMs = 60 * MIN;
+  let concurrent = 0, inside = false;
+  w.meta.onCall = async () => {
+    if (inside) return;
+    inside = true;
+    w.tick(14_000); // cada chamada demora quase o prazo dela
+    await w.beat([["c81", "disconnected"]], 0);
+    concurrent += (await w.run()).processed;
+    inside = false;
+  };
+  await w.run();
+  assert(w.now() - T0 > 3 * 60_000, "a execução durou muito mais que a posse de 60 s");
+  assertEquals(concurrent, 0);
+  assertEquals([...w.meta.writes].sort(), ["700001", "700002", "900001", "900002"]);
+});
+
+Deno.test("posse perdida: o dono antigo para, não envia POST e não grava mais nada", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  let snapshot = "";
+  w.meta.onCall = (op) => {
+    if (op !== "get" || snapshot) return;
+    const i = w.store.intents[0];
+    Object.assign(i, { lease_owner: "outro", fence: i.fence + 1 });
+    snapshot = JSON.stringify([w.store.actions, i]);
+  };
+  const r = await w.run();
+  assertEquals(w.meta.writes, []);
+  assert(r.skipped.some((s) => s.reason === "lease_lost"));
+  assertEquals(JSON.stringify([w.store.actions, w.store.intents[0]]), snapshot);
+});
+
+Deno.test("executor interrompido: a posse vence sozinha e outro conclui", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  await w.store.claimIntent(w.store.intents[0], "morto", 60_000, new Date(w.now()));
+  await w.run();
+  assertEquals(w.meta.writes, []);
+  await w.cycle("c81", 61_000);
+  assertEquals(w.meta.writes, ["900001", "700001"]);
+});
+
+Deno.test("POST processado com resposta perdida: reconcilia lendo o status, sem repetir o POST", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  w.meta.loseResponse.add("900001");
+  await w.down("c81", 4);
+  await w.run();
+  assertEquals([w.status("900001"), w.store.actions[0].result], ["PAUSED", "retry"]);
+  assert(!w.store.notifications.some((n) => n.kind === "paused"));
+  await w.cycle("c81");
+  assertEquals(w.meta.writes.filter((id) => id === "900001").length, 1);
+  assertEquals(w.store.actions[0].result, "paused");
+});
+
+Deno.test("chave de emergência ligada entre a revalidação e o envio: a autorização atômica barra o POST", async () => {
+  const w = world([camp(1, "CHIP81-a")]);
+  await w.chip("c81", "81");
+  await w.down("c81", 4);
+  const authorize = w.store.authorizeWrite.bind(w.store);
+  w.store.authorizeWrite = (i, ttl, min) => {
+    w.store.settings.get(ORG)!.writes_enabled = false;
+    return authorize(i, ttl, min);
+  };
+  const r = await w.run();
+  assertEquals([w.meta.writes.length, w.store.actions[0].write_sent], [0, false]);
+  assert(r.skipped.some((s) => s.reason === "kill_switch"));
+});
+
+Deno.test("cliente Meta: o único corpo de escrita possível é status=PAUSED", async () => {
+  const bodies: string[] = [];
+  let renewed = 0;
+  const client = createMetaClient({
+    token: "t", version: "v27.0", allowWrites: true, beforeRequest: () => { renewed++; return Promise.resolve(); },
+    fetchImpl: (async (_u: unknown, init: RequestInit) => { bodies.push(String(init.body ?? "")); return Response.json({ success: true, data: [] }); }) as typeof fetch,
+  });
+  await client.pause("900001");
+  await client.listCampaigns("1486618722098425");
+  assertEquals(bodies.filter(Boolean), ["status=PAUSED"]);
+  assertEquals(renewed, 2);
 });

@@ -7,9 +7,10 @@ import type { GuardConfig } from "./config.ts";
 import { campaignCodes, resolveMapping } from "./match.ts";
 import { MetaError, type MetaClient, type MetaObject } from "./meta-client.ts";
 import { connectedNow } from "./record.ts";
-import type { Action, AdAccount, CampaignLink, GuardStore, Intent, NewAction } from "./types.ts";
+import { type Action, type AdAccount, type CampaignLink, type GuardStore, type Intent, LeaseLostError, type NewAction } from "./types.ts";
 
-export const LEASE_MS = 2 * 60_000;
+/** posse curta, renovada antes de cada chamada externa (cada uma tem timeout de 15 s) */
+export const LEASE_MS = 60_000;
 const MIN = 60_000;
 const BUCKET = 30 * MIN;
 const OPEN_RESULTS = ["planned", "retry", "unconfirmed"];
@@ -20,7 +21,7 @@ export interface ExecutorDeps {
   config: GuardConfig;
   now: () => Date;
   runId: string;
-  createClient: (token: string, allowWrites: boolean) => MetaClient;
+  createClient: (token: string, allowWrites: boolean, beforeRequest: () => Promise<void>) => MetaClient;
   log: (event: string, fields: Record<string, unknown>) => void;
 }
 
@@ -74,6 +75,9 @@ interface Ctx {
   summary: RunSummary;
   startedAt: number;
   halted: boolean;
+  /** outro executor assumiu: não grava mais nada desta intenção */
+  lost: boolean;
+  renewedAt: number;
   /** há algo que deveria estar pausado e não está comprovadamente */
   unprotected: boolean;
   outOfBudget: boolean;
@@ -118,8 +122,24 @@ function latest(ctx: Ctx): Action[] {
   return [...byObject.values()];
 }
 
+function lose(ctx: Ctx) {
+  if (ctx.lost) return;
+  ctx.lost = ctx.halted = true;
+  ctx.summary.skipped.push({ intent: ctx.intent.id, reason: "lease_lost" });
+  ctx.deps.log("lease_lost", { intent: ctx.intent.id });
+}
+
+/** Mantém todas as posses desta execução. Chamado antes de cada requisição à Meta. */
+async function keepAlive(deps: ExecutorDeps, ctxs: Ctx[]) {
+  for (const ctx of ctxs) {
+    if (ctx.lost || deps.now().getTime() - ctx.renewedAt < LEASE_MS / 3) continue;
+    if (await deps.store.renewLease(ctx.intent, LEASE_MS)) ctx.renewedAt = deps.now().getTime();
+    else lose(ctx);
+  }
+}
+
 async function save(ctx: Ctx, id: string, patch: Partial<Action>) {
-  const updated = await ctx.deps.store.updateAction(id, patch);
+  const updated = await ctx.deps.store.updateAction(id, { ...patch, fence: ctx.intent.fence });
   const i = ctx.actions.findIndex((a) => a.id === id);
   if (i >= 0) ctx.actions[i] = updated;
   return updated;
@@ -132,6 +152,7 @@ async function plan(
   obj: { type: "campaign" | "adset"; id: string; name: string; campaignId: string; source: "name" | "manual" },
 ): Promise<void> {
   const { deps, intent } = ctx;
+  if (ctx.lost) return;
   const previous = latest(ctx).find((a) => a.object_id === obj.id);
   if (previous && (OPEN_RESULTS.includes(previous.result) || intent.dry_run)) return;
 
@@ -176,6 +197,7 @@ async function plan(
     association_source: obj.source,
     run_id: deps.runId,
     dry_run: intent.dry_run,
+    fence: intent.fence,
     created_at: deps.now().toISOString(),
     confirmed_at: null,
   };
@@ -218,11 +240,20 @@ async function execute(ctx: Ctx, action: Action): Promise<void> {
     }
     const alreadySent = action.write_sent;
     await save(ctx, action.id, { write_sent: true }); // registro antes do POST
-    // última checagem (reconexão, chave de emergência) sem nenhum outro passo entre ela e o POST
     if (!await stillDown(ctx)) {
       await save(ctx, action.id, { write_sent: alreadySent });
       return;
     }
+    // autorização atômica no banco (posse, chave de emergência, queda atual); nada entre ela e o POST
+    const auth = await deps.store.authorizeWrite(intent, LEASE_MS, new Date(deps.now().getTime() - deps.config.maxEvidenceAgeMs));
+    if (auth === "lease_lost") return lose(ctx);
+    if (auth !== "ok") {
+      ctx.halted = true;
+      ctx.summary.skipped.push({ intent: intent.id, reason: auth });
+      await save(ctx, action.id, { write_sent: alreadySent });
+      return;
+    }
+    ctx.renewedAt = deps.now().getTime();
     sent = true;
     ctx.summary.writes++;
     await account.client.pause(action.object_id);
@@ -232,6 +263,8 @@ async function execute(ctx: Ctx, action: Action): Promise<void> {
       result: "paused", status_confirmed: "PAUSED", confirmed_at: deps.now().toISOString(), error_code: null, next_attempt_at: null,
     });
   } catch (e) {
+    if (e instanceof LeaseLostError) return lose(ctx);
+    if (!(e instanceof MetaError) && !sent) throw e; // falha do banco: não é erro da Meta
     const err = e instanceof MetaError ? e : new MetaError("other", "unexpected");
     const attempts = action.attempts + (err.kind === "rate_limit" || err.kind === "token" ? 0 : 1);
     await save(ctx, action.id, {
@@ -292,6 +325,7 @@ async function discover(ctx: Ctx, links: CampaignLink[]) {
         await plan(ctx, account, { type: "campaign", id: campaign.id, name: campaign.name ?? campaign.id, campaignId: campaign.id, source });
       }
     } catch (e) {
+      if (e instanceof LeaseLostError) { lose(ctx); continue; }
       account.listFailed = true;
       await accountError(ctx, account, e);
     }
@@ -317,6 +351,7 @@ async function planAdSets(ctx: Ctx) {
       }
       await save(ctx, campaign.id, { adsets_listed: true });
     } catch (e) {
+      if (e instanceof LeaseLostError) return lose(ctx);
       await accountError(ctx, account, e);
     }
   }
@@ -336,6 +371,7 @@ async function reinforceAdSets(ctx: Ctx) {
         await plan(ctx, account, { type: "adset", id: a.object_id, name: a.object_name, campaignId: a.campaign_id, source: a.association_source });
       }
     } catch (e) {
+      if (e instanceof LeaseLostError) return lose(ctx);
       await accountError(ctx, account, e);
     }
   }
@@ -345,6 +381,7 @@ const pending = (ctx: Ctx, type: Action["object_type"]) => latest(ctx).filter((a
 
 async function finalize(ctx: Ctx) {
   const { deps, intent } = ctx;
+  if (ctx.lost) return;
   const open = latest(ctx).some((a) => OPEN_RESULTS.includes(a.result)) || campaignsNeedingAdSets(ctx).length > 0;
   const complete = !open && !ctx.unprotected && !ctx.halted && !ctx.outOfBudget;
   const paused = latest(ctx).filter((a) => a.result === (intent.dry_run ? "dry_run" : "paused"));
@@ -392,76 +429,84 @@ export async function runExecutor(deps: ExecutorDeps): Promise<RunSummary> {
       .filter((i) => i.dry_run === config.dryRun && i.next_attempt_at && Date.parse(i.next_attempt_at) <= deps.now().getTime());
     if (!due.length) continue;
 
+    const held: Ctx[] = []; // tudo que esta execução detém, para renovar e devolver
     const accounts: Account[] = [];
     const missingToken: AdAccount[] = [];
     for (const a of await store.listAccounts(orgId)) {
       const token = await store.getAccountToken(orgId, a.ad_account_id);
-      if (token) accounts.push({ ...a, client: deps.createClient(token, !config.dryRun) });
+      if (token) accounts.push({ ...a, client: deps.createClient(token, !config.dryRun, () => keepAlive(deps, held)) });
       else missingToken.push(a);
     }
     const instances = await store.listInstances(orgId);
 
     const ctxs: Ctx[] = [];
     const guard = async (ctx: Ctx, step: () => Promise<unknown>) => {
+      if (ctx.lost) return;
       try {
         await step();
       } catch (e) {
+        if (e instanceof LeaseLostError) return lose(ctx);
         ctx.halted = true; // falha de banco em uma intenção não derruba as demais
         deps.log("operational_error", { intent: ctx.intent.id, error: (e as Error)?.message });
       }
     };
-    for (const intent of due) {
-      const claimed = await store.claimIntent(intent, deps.now(), LEASE_MS);
-      if (!claimed) continue;
-      const ctx: Ctx = {
-        deps, intent: claimed, accounts, summary, startedAt, halted: false, unprotected: false, outOfBudget: false,
-        connectionName: instances.find((i) => i.id === intent.connection_id)?.name ?? intent.connection_id,
-        actions: [],
-      };
-      await guard(ctx, async () => {
-        ctx.actions = await store.listActions(claimed.id);
-        summary.processed++;
-        if (claimed.status === "recovered") {
-          ctx.halted = true;
-          await finishRecovered(ctx);
-          return;
-        }
-        const verdict = await revalidate(deps, claimed);
-        if (!verdict.go) {
-          ctx.halted = true;
-          summary.skipped.push({ intent: claimed.id, reason: verdict.reason });
-          const acted = ctx.actions.some((a) => a.write_sent || a.result === "dry_run");
-          const status = verdict.reason === "reconnected" && acted ? "recovered" : verdict.status ?? claimed.status;
-          await store.updateIntent(claimed, {
-            status, status_reason: verdict.reason,
-            next_attempt_at: ["pending", "enforcing", "recovered"].includes(status)
-              ? new Date(deps.now().getTime() + config.enforceIntervalMs).toISOString()
-              : null,
-          });
-          return;
-        }
-        for (const a of missingToken) await unprotected(ctx, { ...a, client: null as never }, "conta sem token configurado", "token_invalid");
-        ctxs.push(ctx);
-      });
-    }
+    try {
+      for (const intent of due) {
+        await keepAlive(deps, held);
+        const claimed = await store.claimIntent(intent, deps.runId, LEASE_MS, deps.now());
+        if (!claimed) continue;
+        const ctx: Ctx = {
+          deps, intent: claimed, accounts, summary, startedAt, halted: false, unprotected: false, outOfBudget: false,
+          lost: false, renewedAt: deps.now().getTime(),
+          connectionName: instances.find((i) => i.id === intent.connection_id)?.name ?? intent.connection_id,
+          actions: [],
+        };
+        held.push(ctx);
+        await guard(ctx, async () => {
+          ctx.actions = await store.listActions(claimed.id);
+          summary.processed++;
+          if (claimed.status === "recovered") {
+            ctx.halted = true;
+            await finishRecovered(ctx);
+            return;
+          }
+          const verdict = await revalidate(deps, claimed);
+          if (!verdict.go) {
+            ctx.halted = true;
+            summary.skipped.push({ intent: claimed.id, reason: verdict.reason });
+            const acted = ctx.actions.some((a) => a.write_sent || a.result === "dry_run");
+            const status = verdict.reason === "reconnected" && acted ? "recovered" : verdict.status ?? claimed.status;
+            await store.updateIntent(claimed, {
+              status, status_reason: verdict.reason,
+              next_attempt_at: ["pending", "enforcing", "recovered"].includes(status)
+                ? new Date(deps.now().getTime() + config.enforceIntervalMs).toISOString()
+                : null,
+            });
+            return;
+          }
+          for (const a of missingToken) await unprotected(ctx, { ...a, client: null as never }, "conta sem token configurado", "token_invalid");
+          ctxs.push(ctx);
+        });
+      }
 
-    const links = ctxs.length ? await store.listLinks(orgId) : [];
-    // todas as campanhas de todos os chips primeiro: é o que interrompe o gasto
-    for (const ctx of ctxs) await guard(ctx, () => discover(ctx, links));
-    for (const ctx of ctxs) for (const a of pending(ctx, "campaign")) await guard(ctx, () => execute(ctx, a));
-    for (const ctx of ctxs) await guard(ctx, () => planAdSets(ctx));
-    for (const ctx of ctxs) for (const a of pending(ctx, "adset")) await guard(ctx, () => execute(ctx, a));
-    for (const ctx of ctxs) {
-      await guard(ctx, async () => {
-        await reinforceAdSets(ctx);
-        for (const a of pending(ctx, "adset").filter((a) => a.kind === "repause")) await execute(ctx, a);
-      });
-    }
-    for (const ctx of ctxs) {
-      try {
-        await finalize(ctx);
-      } catch (e) {
-        deps.log("operational_error", { intent: ctx.intent.id, error: (e as Error)?.message });
+      const links = ctxs.length ? await store.listLinks(orgId) : [];
+      // todas as campanhas de todos os chips primeiro: é o que interrompe o gasto
+      for (const ctx of ctxs) await guard(ctx, () => discover(ctx, links));
+      for (const ctx of ctxs) for (const a of pending(ctx, "campaign")) await guard(ctx, () => execute(ctx, a));
+      for (const ctx of ctxs) await guard(ctx, () => planAdSets(ctx));
+      for (const ctx of ctxs) for (const a of pending(ctx, "adset")) await guard(ctx, () => execute(ctx, a));
+      for (const ctx of ctxs) {
+        await guard(ctx, async () => {
+          await reinforceAdSets(ctx);
+          for (const a of pending(ctx, "adset").filter((a) => a.kind === "repause")) await execute(ctx, a);
+        });
+      }
+      for (const ctx of ctxs) await guard(ctx, () => finalize(ctx));
+    } finally {
+      // devolve as posses; se isto falhar (ou a execução morrer antes), vencem sozinhas em LEASE_MS
+      for (const ctx of held) {
+        if (ctx.lost) continue;
+        await store.releaseLease(ctx.intent).catch((e) => deps.log("operational_error", { intent: ctx.intent.id, error: (e as Error)?.message }));
       }
     }
   }

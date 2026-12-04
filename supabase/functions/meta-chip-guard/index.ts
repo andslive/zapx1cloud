@@ -32,7 +32,8 @@ Deno.serve(async (req) => {
       config,
       now: () => new Date(),
       runId: crypto.randomUUID(),
-      createClient: (token, allowWrites) => createMetaClient({ token, version: config.graphVersion, allowWrites }),
+      createClient: (token, allowWrites, beforeRequest) =>
+        createMetaClient({ token, version: config.graphVersion, allowWrites, beforeRequest }),
       log,
     });
     const notified = await flushNotifications(db, { url, serviceKey }, log);

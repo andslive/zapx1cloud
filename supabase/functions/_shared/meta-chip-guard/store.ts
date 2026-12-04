@@ -1,5 +1,5 @@
 /** GuardStore sobre supabase-js (service_role). Toda falha lança: nunca é tratada como "nada a fazer". */
-import type { Action, GuardStore, Intent } from "./types.ts";
+import { type Action, type GuardStore, type Intent, LeaseLostError } from "./types.ts";
 
 export class GuardStoreError extends Error {
   constructor(public op: string, public code: string) {
@@ -36,8 +36,8 @@ export function createSupabaseGuardStore(db: any): GuardStore {
     async listOrganizations() {
       return (await all("list_orgs", () => table("settings").select("organization_id"), "organization_id")).map((r) => r.organization_id);
     },
-    async patchSettings(orgId, patch) {
-      check("patch_settings", await table("settings").update(patch).eq("organization_id", orgId));
+    async touchHeartbeat(orgId, at) {
+      check("touch_heartbeat", await db.rpc("touch_meta_guard_heartbeat", { p_organization_id: orgId, p_at: at.toISOString() }));
     },
     async getStreak(id) {
       return check("get_streak", await table("streaks").select("*").eq("connection_id", id).maybeSingle()) ?? null;
@@ -46,7 +46,9 @@ export function createSupabaseGuardStore(db: any): GuardStore {
       return await all("list_streaks", () => table("streaks").select("*").eq("organization_id", orgId), "connection_id");
     },
     async saveStreaks(rows) {
-      if (rows.length) check("save_streaks", await db.rpc("save_meta_guard_streaks", { p_rows: rows }));
+      if (!rows.length) return [];
+      const data = check("save_streaks", await db.rpc("save_meta_guard_streaks", { p_rows: rows })) as unknown[] ?? [];
+      return data.map((r: any) => typeof r === "string" ? r : r.save_meta_guard_streaks);
     },
     async listInstances(orgId) {
       // nunca seleciona instance_token: credencial não é identificador
@@ -77,13 +79,8 @@ export function createSupabaseGuardStore(db: any): GuardStore {
       check("save_link", await table("campaign_links").upsert({ organization_id: orgId, ...link },
         { onConflict: "organization_id,campaign_id", ignoreDuplicates: true }));
     },
-    async createIntent(i) {
-      const r = await table("intents").insert(i).select("*").single();
-      if (!r.error) return { created: true, intent: r.data as Intent };
-      if (r.error.code !== "23505") throw new GuardStoreError("create_intent", r.error.code ?? "unknown");
-      const cur = check("create_intent_lookup", await table("intents").select("*")
-        .eq("episode_id", i.episode_id).eq("dry_run", i.dry_run).single());
-      return { created: false, intent: cur as Intent };
+    async openIntent(i) {
+      return (check("open_intent", await db.rpc("meta_guard_open_intent", { p: i })) as Intent | null) ?? null;
     },
     async listOpenIntents(orgId) {
       return await all("open_intents", () => table("intents").select("*").eq("organization_id", orgId).in("status", OPEN_STATUSES), "id");
@@ -91,11 +88,23 @@ export function createSupabaseGuardStore(db: any): GuardStore {
     async listIntentsByStatus(orgId, statuses) {
       return await all("list_intents", () => table("intents").select("*").eq("organization_id", orgId).in("status", statuses), "created_at");
     },
-    async claimIntent(i, now, leaseMs) {
-      const rows = check("claim_intent", await table("intents")
-        .update({ version: i.version + 1, next_attempt_at: new Date(now.getTime() + leaseMs).toISOString() })
-        .eq("id", i.id).eq("version", i.version).select("*")) as Intent[] ?? [];
-      return rows.length === 1 ? rows[0] : null;
+    async claimIntent(i, owner, ttlMs, due) {
+      return (check("claim_intent", await db.rpc("meta_guard_claim_intent", {
+        p_intent_id: i.id, p_owner: owner, p_ttl_ms: ttlMs, p_due: due.toISOString(),
+      })) as Intent | null) ?? null;
+    },
+    async renewLease(i, ttlMs) {
+      return check("renew_lease", await db.rpc("meta_guard_renew_lease", {
+        p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence, p_ttl_ms: ttlMs,
+      })) === true;
+    },
+    async releaseLease(i) {
+      check("release_lease", await db.rpc("meta_guard_release_lease", { p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence }));
+    },
+    async authorizeWrite(i, ttlMs, minEvidence) {
+      return String(check("authorize_write", await db.rpc("meta_guard_authorize_write", {
+        p_intent_id: i.id, p_owner: i.lease_owner, p_fence: i.fence, p_ttl_ms: ttlMs, p_min_evidence: minEvidence.toISOString(),
+      })));
     },
     async updateIntent(i, patch) {
       const rows = check("update_intent", await table("intents").update({ ...patch, version: i.version + 1, updated_at: new Date().toISOString() })
@@ -108,11 +117,18 @@ export function createSupabaseGuardStore(db: any): GuardStore {
     async createAction(a) {
       const r = await table("actions").insert(a).select("*").single();
       if (!r.error) return r.data as Action;
+      if (r.error.code === "P0MG1") throw new LeaseLostError();
       if (r.error.code !== "23505") throw new GuardStoreError("create_action", r.error.code ?? "unknown");
-      return check("create_action_lookup", await table("actions").select("*").eq("idempotency_key", a.idempotency_key).single()) as Action;
+      const same = check("create_action_lookup", await table("actions").select("*").eq("idempotency_key", a.idempotency_key).maybeSingle());
+      if (same) return same as Action;
+      // outra ação em aberto para o mesmo objeto
+      return check("create_action_open", await table("actions").select("*").eq("intent_id", a.intent_id).eq("object_id", a.object_id)
+        .in("result", ["planned", "retry", "unconfirmed"]).single()) as Action;
     },
     async updateAction(id, patch) {
-      return check("update_action", await table("actions").update(patch).eq("id", id).select("*").single()) as Action;
+      const r = await table("actions").update(patch).eq("id", id).select("*").single();
+      if (r.error?.code === "P0MG1") throw new LeaseLostError();
+      return check("update_action", r) as Action;
     },
     async enqueueNotification(n) {
       const r = await table("notifications").insert(n);

@@ -17,10 +17,17 @@ export interface Intent {
   next_attempt_at: string | null;
   approved_at: string | null;
   version: number;
+  /** posse do executor; fence cresce a cada posse */
+  lease_owner: string | null;
+  lease_until: string | null;
+  fence: number;
   created_at: string;
 }
 
-export type NewIntent = Omit<Intent, "id" | "version" | "created_at" | "attempts" | "approved_at">;
+export type NewIntent = Omit<
+  Intent,
+  "id" | "version" | "created_at" | "attempts" | "approved_at" | "lease_owner" | "lease_until" | "fence"
+>;
 
 /** Não existe resultado "desisti": o que não foi pausado continua em retry. */
 export type ActionResult = "planned" | "paused" | "already_paused" | "unconfirmed" | "retry" | "dry_run" | "abandoned";
@@ -55,6 +62,8 @@ export interface Action {
   association_source: "name" | "manual";
   run_id: string;
   dry_run: boolean;
+  /** posse sob a qual a linha foi gravada; o banco recusa posse antiga */
+  fence: number;
   created_at: string;
   confirmed_at: string | null;
 }
@@ -66,6 +75,8 @@ export interface Settings {
   activated_at: string | null;
   /** chave de emergência lida antes de CADA escrita */
   writes_enabled: boolean;
+  /** preenchido pelo banco na primeira liberação de escrita */
+  real_activated_at: string | null;
   last_heartbeat_at: string | null;
 }
 
@@ -92,15 +103,23 @@ export interface Notification {
   message: string;
 }
 
+export class LeaseLostError extends Error {
+  constructor() {
+    super("meta_guard_lease_lost");
+    this.name = "LeaseLostError";
+  }
+}
+
 export interface GuardStore {
   getSettings(orgId: string): Promise<Settings | null>;
   listOrganizations(): Promise<string[]>;
-  patchSettings(orgId: string, patch: Partial<Settings>): Promise<void>;
+  /** Monotônico: nunca retrocede. */
+  touchHeartbeat(orgId: string, at: Date): Promise<void>;
 
   getStreak(connectionId: string): Promise<Streak | null>;
   listStreaks(orgId: string): Promise<Streak[]>;
-  /** Em lote; o banco ignora linha mais antiga que a já gravada. */
-  saveStreaks(rows: Streak[]): Promise<void>;
+  /** Em lote, compare-and-set por linha. Devolve os connection_id aceitos. */
+  saveStreaks(rows: Streak[]): Promise<string[]>;
 
   listInstances(orgId: string): Promise<InstanceRef[]>;
   listChipCodes(orgId: string): Promise<ChipCode[]>;
@@ -110,19 +129,28 @@ export interface GuardStore {
   listLinks(orgId: string): Promise<CampaignLink[]>;
   saveLink(orgId: string, link: CampaignLink): Promise<void>;
 
-  /** Idempotente por (episode_id, dry_run). */
-  createIntent(i: NewIntent): Promise<{ created: boolean; intent: Intent }>;
+  /**
+   * Cria (ou reavalia, se estava blocked) a intenção, só se o episódio ainda é a queda atual confirmada.
+   * Idempotente por (episode_id, dry_run). null = nada mudou.
+   */
+  openIntent(i: NewIntent): Promise<Intent | null>;
   /** pending, enforcing, held e blocked */
   listOpenIntents(orgId: string): Promise<Intent[]>;
   listIntentsByStatus(orgId: string, statuses: IntentStatus[]): Promise<Intent[]>;
-  /** Lock por intenção (compare-and-swap em version + prazo). null = outro executor pegou. */
-  claimIntent(i: Intent, now: Date, leaseMs: number): Promise<Intent | null>;
+  /** Posse com prazo (relógio do banco). null = outro executor está com ela ou não está vencida. */
+  claimIntent(i: Intent, owner: string, ttlMs: number, due: Date): Promise<Intent | null>;
+  /** false = a posse mudou de mãos. */
+  renewLease(i: Intent, ttlMs: number): Promise<boolean>;
+  releaseLease(i: Intent): Promise<void>;
+  /** Última checagem antes de um POST, numa transação: posse, status, chave de emergência e queda atual. */
+  authorizeWrite(i: Intent, ttlMs: number, minEvidence: Date): Promise<string>;
   updateIntent(i: Intent, patch: Partial<Intent>): Promise<Intent | null>;
 
   listActions(intentId: string): Promise<Action[]>;
-  /** Idempotente por idempotency_key. */
+  /** Idempotente por idempotency_key e por ação em aberto do objeto. Lança LeaseLostError se a posse mudou. */
   createAction(a: NewAction): Promise<Action>;
-  updateAction(id: string, patch: Partial<Action>): Promise<Action>;
+  /** Lança LeaseLostError se a posse mudou. */
+  updateAction(id: string, patch: Partial<Action> & { fence: number }): Promise<Action>;
 
   /** Fila de avisos; a chave repetida é ignorada. */
   enqueueNotification(n: Notification): Promise<boolean>;
