@@ -1,7 +1,7 @@
 // Limite de upload do bloco DOCUMENTO do construtor de funis.
-// Fonte única: UI ("Até 100MB"), validação no navegador e mensagens de erro leem daqui.
+// Fonte única: UI ("Até 50MB"), validação no navegador e mensagens de erro leem daqui.
 // Não vale para imagem, vídeo e áudio (continuam com o padrão do componente de upload).
-export const FUNNEL_DOCUMENT_MAX_MB = 100;
+export const FUNNEL_DOCUMENT_MAX_MB = 50;
 export const FUNNEL_DOCUMENT_MAX_BYTES = FUNNEL_DOCUMENT_MAX_MB * 1024 * 1024;
 
 /** Válido quando 0 < size <= limite (exatamente o limite é aceito). */

@@ -1,21 +1,47 @@
 // deno test --no-check src/lib/funnel-document-limits.test.ts
-import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
+// Sem imports remotos nem tipos do Deno: o arquivo fica dentro do escopo do tsc (src/) sem gerar erros.
+declare const Deno: { test: (name: string, fn: () => void | Promise<void>) => void };
+
+function assert(cond: unknown, msg = "asserção falhou"): void {
+  if (!cond) throw new Error(msg);
+}
+function assertEquals<T>(actual: T, expected: T): void {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`esperado ${JSON.stringify(expected)}, recebido ${JSON.stringify(actual)}`);
+  }
+}
+async function assertRejects(fn: () => Promise<unknown>, _cls: unknown, contains: string): Promise<void> {
+  try {
+    await fn();
+  } catch (e) {
+    assert(String((e as Error).message).includes(contains), `mensagem sem "${contains}": ${(e as Error).message}`);
+    return;
+  }
+  throw new Error("deveria ter rejeitado");
+}
 import { FUNNEL_DOCUMENT_MAX_BYTES, FUNNEL_DOCUMENT_MAX_MB, fileTooLargeMessage, formatMB, isWithinSizeLimit } from "./funnel-document-limits.ts";
 import { encodeStoragePath, uploadWithProgress } from "./storage-upload-progress.ts";
 
 const MB = 1024 * 1024;
 
-Deno.test("limite do bloco documento é 100 MB, centralizado", () => {
-  assertEquals(FUNNEL_DOCUMENT_MAX_MB, 100);
-  assertEquals(FUNNEL_DOCUMENT_MAX_BYTES, 104857600);
+Deno.test("limite do bloco documento é 50 MB, centralizado", () => {
+  assertEquals(FUNNEL_DOCUMENT_MAX_MB, 50);
+  assertEquals(FUNNEL_DOCUMENT_MAX_BYTES, 52428800);
 });
 
-Deno.test("tamanhos pedidos: 5, 15, 16, 25, 50, 99 e exatamente 100 MB passam; 100 MB + 1 byte e 101 MB bloqueiam", () => {
-  for (const mb of [5, 15, 16, 25, 50, 99, 100]) assert(isWithinSizeLimit(mb * MB, 100), `${mb} MB deveria passar`);
-  assert(!isWithinSizeLimit(100 * MB + 1, 100));
-  assert(!isWithinSizeLimit(101 * MB, 100));
-  assert(!isWithinSizeLimit(0, 100));
-  assert(!isWithinSizeLimit(NaN, 100));
+Deno.test("tamanhos pedidos: 15, 16, 25, 49 e exatamente 50 MB passam; 50 MB + 1 byte, 51 e 100 MB bloqueiam", () => {
+  for (const mb of [5, 15, 16, 25, 49, 50]) assert(isWithinSizeLimit(mb * MB, FUNNEL_DOCUMENT_MAX_MB), `${mb} MB deveria passar`);
+  assert(!isWithinSizeLimit(50 * MB + 1, FUNNEL_DOCUMENT_MAX_MB));
+  assert(!isWithinSizeLimit(51 * MB, FUNNEL_DOCUMENT_MAX_MB));
+  assert(!isWithinSizeLimit(100 * MB, FUNNEL_DOCUMENT_MAX_MB));
+  assert(!isWithinSizeLimit(0, FUNNEL_DOCUMENT_MAX_MB));
+  assert(!isWithinSizeLimit(NaN, FUNNEL_DOCUMENT_MAX_MB));
+});
+
+Deno.test("limite em bytes do frontend é idêntico ao do bucket product-documents (52428800) e da faixa de 50 MB do Storage", () => {
+  assertEquals(FUNNEL_DOCUMENT_MAX_BYTES, 52428800);
+  assert(isWithinSizeLimit(52428800, FUNNEL_DOCUMENT_MAX_MB));
+  assert(!isWithinSizeLimit(52428801, FUNNEL_DOCUMENT_MAX_MB));
 });
 
 Deno.test("limite padrão antigo (15 MB) segue valendo para quem não passa maxSizeMB", () => {
@@ -24,7 +50,7 @@ Deno.test("limite padrão antigo (15 MB) segue valendo para quem não passa maxS
 });
 
 Deno.test("mensagem de erro cita nome, tamanho e o limite", () => {
-  assertEquals(fileTooLargeMessage("Cartinha.pdf", 120 * MB, 100), "Arquivo Cartinha.pdf muito grande (120,0 MB). Máximo 100MB.");
+  assertEquals(fileTooLargeMessage("Cartinha.pdf", 120 * MB, 50), "Arquivo Cartinha.pdf muito grande (120,0 MB). Máximo 50MB.");
   assertEquals(formatMB(1.5 * MB), "1,5 MB");
 });
 
@@ -79,4 +105,16 @@ Deno.test("upload interrompido: erro de rede, timeout e cancelamento rejeitam", 
   const r = run(() => { /* nunca responde */ }, { signal: ac.signal });
   queueMicrotask(() => ac.abort());
   await assertRejects(() => r.p, Error, "cancelado");
+});
+
+Deno.test("arquivos reais de 15, 16, 25, 49 e 50 MB entram no multipart com o tamanho exato; acima de 50 MB é barrado antes do upload", async () => {
+  for (const mb of [15, 16, 25, 49, 50]) {
+    const file = new Blob([new Uint8Array(mb * MB)]);
+    assert(isWithinSizeLimit(file.size, FUNNEL_DOCUMENT_MAX_MB), `${mb} MB deveria ser aceito`);
+    const { x, p } = run((x) => { x.status = 200; x.onload?.(); }, { file });
+    await p;
+    assertEquals((x.sent as FormData).get("") instanceof Blob ? ((x.sent as FormData).get("") as Blob).size : -1, mb * MB);
+  }
+  const grande = new Blob([new Uint8Array(51 * MB)]);
+  assert(!isWithinSizeLimit(grande.size, FUNNEL_DOCUMENT_MAX_MB), "51 MB deveria ser bloqueado");
 });
