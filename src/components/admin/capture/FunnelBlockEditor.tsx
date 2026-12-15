@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 import { CopyButtonBlockForm } from './CopyButtonBlockForm';
 import { FileAndMediaUpload } from '@/components/ui/file-and-media-upload';
+import { FUNNEL_DOCUMENT_MAX_MB } from '@/lib/funnel-document-limits';
 import { ChargeBlockForm } from './ChargeBlockForm';
 import { ButtonsBlockForm } from './ButtonsBlockForm';
 import { 
@@ -1057,6 +1058,7 @@ export function FunnelBlockEditor({ block, blocks, productId, onUpdate, onConnec
                   });
                 }}
                 type="document"
+                maxSizeMB={FUNNEL_DOCUMENT_MAX_MB}
                 folder={`funnels/${productId}/documents/${block.id}`}
               />
             </div>

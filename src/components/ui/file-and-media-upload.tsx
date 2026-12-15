@@ -7,6 +7,8 @@ import { cn } from '@/lib/utils';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { useAuth } from '@/hooks/useAuth';
+import { fileTooLargeMessage } from '@/lib/funnel-document-limits';
+import { uploadWithProgress } from '@/lib/storage-upload-progress';
 
 interface FileAndMediaUploadProps {
   value?: string;
@@ -80,6 +82,7 @@ export function FileAndMediaUpload({
 }: FileAndMediaUploadProps) {
   const { profile } = useAuth();
   const [isUploading, setIsUploading] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
   const [showUrl, setShowUrl] = useState(false);
 
   const maxFileSize = maxSizeMB * 1024 * 1024;
@@ -94,11 +97,29 @@ export function FileAndMediaUpload({
       const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const storagePath = `${profile.organization_id}/${folder}/${uniqueId}-${cleanFileName}`;
 
-      const { error: uploadError } = await supabase.storage
-        .from(bucket)
-        .upload(storagePath, file, { upsert: true });
+      if (type === 'document') {
+        // Documentos podem ser grandes: upload com barra de progresso (mesmo cache-control do supabase-js).
+        const { data: sessionData } = await supabase.auth.getSession();
+        const accessToken = sessionData.session?.access_token;
+        if (!accessToken) throw new Error('Sessão expirada. Entre novamente.');
+        setProgress(0);
+        await uploadWithProgress({
+          supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
+          apiKey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+          accessToken,
+          bucket,
+          path: storagePath,
+          file,
+          upsert: true,
+          onProgress: setProgress,
+        });
+      } else {
+        const { error: uploadError } = await supabase.storage
+          .from(bucket)
+          .upload(storagePath, file, { upsert: true });
 
-      if (uploadError) throw uploadError;
+        if (uploadError) throw uploadError;
+      }
 
       const { data: publicUrlData } = supabase.storage
         .from(bucket)
@@ -115,8 +136,9 @@ export function FileAndMediaUpload({
       toast.error('Erro ao enviar arquivo: ' + (error.message || 'Erro desconhecido'));
     } finally {
       setIsUploading(false);
+      setProgress(null);
     }
-  }, [bucket, folder, onChange]);
+  }, [bucket, folder, onChange, profile?.organization_id, type]);
 
   const onDrop = useCallback((acceptedFiles: File[]) => {
     if (acceptedFiles.length === 0) return;
@@ -128,7 +150,7 @@ export function FileAndMediaUpload({
           if (file.size <= maxFileSize) {
             await uploadFile(file);
           } else {
-            toast.error(`Arquivo ${file.name} muito grande. Máximo ${maxSizeMB}MB.`);
+            toast.error(fileTooLargeMessage(file.name, file.size, maxSizeMB));
           }
         }
       };
@@ -136,7 +158,7 @@ export function FileAndMediaUpload({
     } else {
       const file = acceptedFiles[0];
       if (file.size > maxFileSize) {
-        toast.error(`Arquivo muito grande. Máximo ${maxSizeMB}MB.`);
+        toast.error(fileTooLargeMessage(file.name, file.size, maxSizeMB));
         return;
       }
       uploadFile(file);
@@ -181,7 +203,14 @@ export function FileAndMediaUpload({
         {isUploading ? (
           <div className="flex flex-col items-center gap-2">
             <Loader2 className="h-8 w-8 animate-spin text-primary" />
-            <span className="text-xs text-muted-foreground">Enviando...</span>
+            <span className="text-xs text-muted-foreground">
+              {progress !== null ? `Enviando... ${progress}%` : 'Enviando...'}
+            </span>
+            {progress !== null && (
+              <div className="h-1.5 w-40 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+                <div className="h-full bg-primary transition-all" style={{ width: `${progress}%` }} />
+              </div>
+            )}
           </div>
         ) : (value && !multiple) ? (
           <div className="w-full flex flex-col items-center gap-2">
